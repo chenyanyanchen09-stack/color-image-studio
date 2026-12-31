@@ -3,5 +3,6 @@ __pycache__/
 .venv/
 *.cproj
 *.cproj.bak
+*.cproj.*.bak
 build/
 dist/

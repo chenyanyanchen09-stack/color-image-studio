@@ -4,36 +4,26 @@ import os
 import re
 import shutil
 import tempfile
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, replace as updated
+from threading import Lock
 from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 from zipfile import BadZipFile, ZipFile
 
+import numpy as np
 from PIL import Image
 
-from colors import SPACES, process_rgb
-import numpy as np
-
-RATIOS = ("1:2", "9:16", "2:3", "3:4", "5:6", "1:1", "6:5", "4:3", "3:2", "16:9", "2:1", "21:9")
-
-
-def crop_frame(data, ratio):
-    if not ratio:
-        return data
-    width_units, height_units = map(int, ratio.split(":"))
-    height, width = data.shape[:2]
-    crop_width = min(width, max(1, round(height * width_units / height_units)))
-    crop_height = min(height, max(1, round(width * height_units / width_units)))
-    left, top = (width - crop_width) // 2, (height - crop_height) // 2
-    return data[top:top + crop_height, left:left + crop_width]
+from colors import SPACES
+from image_pipeline import RATIOS, file_revision, project_thumbnail
 
 
 def valid_name(name):
     name = name.strip()
     if (not name or len(name) > 64 or name.endswith(".") or
             any(ord(c) < 32 or c in '<>:"/\\|?*' for c in name) or
-            Path(name).is_reserved()):
+            (os.path.isreserved(name) if hasattr(os.path, "isreserved") else Path(name).is_reserved())):
         raise ValueError("名称须为 1 到 64 个字符，不能使用系统保留名、路径符号或以句点结尾。")
     return name
 
@@ -57,9 +47,10 @@ def available_name(folder, name, extension=".cproj"):
 class Project:
     path: Path
     modified: float
-    preview: bytes | None
+    preview: bytes | None  # RGB 像素，空字节表示损坏，None 表示尚未解码
     settings: dict | None
     preview_size: tuple[int, int] | None = None
+    revision: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -71,19 +62,54 @@ class TrashEntry:
 
 
 class ProjectStore:
+    ZIP_LIMIT = 2**31
+    CACHE_ENTRIES = 1024
+    CACHE_BYTES = 64 * 1024 * 1024
+
     def __init__(self, root):
         self.root = Path(root)
         self.archive = self.root / ".archive"
         self.trash = self.root / ".trash"
-        self.cache = {}
+        self.cache = OrderedDict()
+        self._cache_bytes = 0
+        self._cache_lock = Lock()
 
-    @staticmethod
-    def revision(path):
-        try:
-            stat = path.stat()
-            return stat.st_mtime_ns, stat.st_size, stat.st_ino
-        except OSError:
+    revision = staticmethod(file_revision)
+
+    def _drop(self, path):
+        item = self.cache.pop(path, None)
+        if item is not None:
+            self._cache_bytes -= len(item.preview or b"")
+
+    def _invalidate(self, *paths):
+        with self._cache_lock:
+            for key in list(self.cache):
+                if any(key.is_relative_to(path) for path in paths):
+                    self._drop(key)
+
+    def _cached(self, path, revision):
+        with self._cache_lock:
+            item = self.cache.get(path)
+            if item is not None and item.revision == revision:
+                self.cache.move_to_end(path)
+                return item
+            self._drop(path)
             return None
+
+    def _remember(self, item):
+        # 后台扫描与主线程按需加载封面可同时运行。仅在读写缓存时加锁。
+        with self._cache_lock:
+            previous = self.cache.get(item.path)
+            if (previous and previous.revision == item.revision and previous.preview is not None
+                    and item.preview is None):
+                return
+            if self.revision(item.path) != item.revision:
+                return
+            self._drop(item.path)
+            self.cache[item.path] = item
+            self._cache_bytes += len(item.preview or b"")
+            while len(self.cache) > self.CACHE_ENTRIES or self._cache_bytes > self.CACHE_BYTES:
+                self._drop(next(iter(self.cache)))
 
     def folders(self, parent=None):
         parent = parent or self.root
@@ -156,7 +182,7 @@ class ProjectStore:
             info.unlink(missing_ok=True)
             directory.rmdir()
             raise
-        self.cache = {key: value for key, value in self.cache.items() if not key.is_relative_to(path)}
+        self._invalidate(path)
 
     def _trash_entry(self, directory):
         if (directory.parent != self.trash or not re.fullmatch(r"[a-f0-9]{32}", directory.name)
@@ -199,6 +225,7 @@ class ProjectStore:
         if not entry.is_folder and destination.suffix.lower() != ".cproj":
             raise ValueError("项目文件名无效。")
         (entry.directory / "item").rename(destination)
+        self._invalidate(destination)
         (entry.directory / "info.json").unlink()
         entry.directory.rmdir()
 
@@ -223,7 +250,9 @@ class ProjectStore:
             raise FileExistsError("目标位置已有同名文件夹。")
         if parent == self.archive:
             parent.mkdir(exist_ok=True)
-        return folder.rename(target)
+        folder.rename(target)
+        self._invalidate(folder, target)
+        return target
 
     def archive_folder(self, folder):
         parent = folder.parent.relative_to(self.root)
@@ -241,17 +270,35 @@ class ProjectStore:
         (target / ".parent").unlink(missing_ok=True)
         return target
 
-    def import_zip(self, source):
+    @staticmethod
+    def _extract_project(src, out, remaining, task):
+        while True:
+            if task and task.isInterruptionRequested():
+                return None
+            chunk = src.read(min(1024 * 1024, remaining + 1))
+            if not chunk:
+                return remaining
+            if len(chunk) > remaining:
+                raise ValueError("实际解压量超出项目库限制。")
+            out.write(chunk)
+            remaining -= len(chunk)
+
+    def import_zip(self, source, task=None):
         self.root.mkdir(parents=True, exist_ok=True)
         with ZipFile(source) as archive, tempfile.TemporaryDirectory(dir=self.root) as temp:
             members = archive.infolist()
-            if len(members) > 5000 or sum(item.file_size for item in members) > 2**31:
+            if len(members) > 5000 or sum(item.file_size for item in members) > self.ZIP_LIMIT:
                 raise ValueError("压缩包超出项目库限制。")
+            remaining = self.ZIP_LIMIT
             root = None
             for item in members:
+                if task and task.isInterruptionRequested():
+                    return None
                 parts = item.filename.rstrip("/").split("/")
                 if any(valid_name(name) != name or name in (".", "..", ".archive", ".trash") for name in parts):
                     raise ValueError("无效项目路径。")
+                if not item.is_dir() and parts[-1].casefold() in ("thumbs.db", ".ds_store"):
+                    continue
                 if root is None:
                     root = parts[0]
                 if parts[0] != root:
@@ -259,10 +306,15 @@ class ProjectStore:
                 dest = Path(temp).joinpath(*parts)
                 if item.is_dir():
                     dest.mkdir(parents=True, exist_ok=True)
+                elif len(parts) >= 2 and dest.name == ".pinned" and item.file_size == 0:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.touch(exist_ok=False)
                 elif len(parts) >= 2 and dest.suffix.lower() == ".cproj":
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     with archive.open(item) as src, dest.open("xb") as out:
-                        shutil.copyfileobj(src, out)
+                        remaining = self._extract_project(src, out, remaining, task)
+                    if remaining is None:
+                        return None
                     self.load(dest)
                 else:
                     raise ValueError("仅支持项目文件和文件夹。")
@@ -271,18 +323,40 @@ class ProjectStore:
             target = self.folder_path(self.root, root)
             if target.exists():
                 raise FileExistsError("文件夹已存在，请先为原文件夹改名。")
-            return (Path(temp) / root).rename(target)
+            if task and task.isInterruptionRequested():
+                return None
+            (Path(temp) / root).rename(target)
+            if task:
+                task.committed = True
+            self._invalidate(target)
+            return target
 
     def rebuild_preview(self, path):
+        revision = self.revision(path)
         image, settings = self.load(path)
         original = np.asarray(image.convert("RGB"))
         alpha = np.asarray(image.getchannel("A")) if "A" in image.getbands() else None
-        image.thumbnail((1200, 1200))
-        result = process_rgb(crop_frame(np.asarray(image.convert("RGB")), settings.get("ratio")), settings)
+        result = project_thumbnail(original, alpha, settings)
+        if revision is None or self.revision(path) != revision:
+            raise ValueError("项目已被外部修改，请重新打开。")
         backup = path.with_suffix(".cproj.bak")
-        with path.open("rb") as src, backup.open("xb") as out:
-            shutil.copyfileobj(src, out)
-        self.save(path, original, result, settings, replace=True, alpha=alpha)
+        index = 1
+        while True:
+            try:
+                output = backup.open("xb")
+                break
+            except FileExistsError:
+                index += 1
+                backup = path.with_suffix(f".cproj.{index}.bak")
+        try:
+            with output, path.open("rb") as src:
+                shutil.copyfileobj(src, output)
+            self.save(path, original, result, settings, replace=True, alpha=alpha, revision=revision,
+                      reuse_original=True)
+        except Exception:
+            backup.unlink(missing_ok=True)
+            raise
+        return backup
 
     def download(self, folder, destination, task=None):
         with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as stream:
@@ -292,6 +366,8 @@ class ProjectStore:
                 for current in (folder, *self.all_folders(folder)):
                     relative = current.relative_to(folder.parent)
                     output.mkdir(relative.as_posix())
+                    if self.pinned(current):
+                        output.writestr((relative / ".pinned").as_posix(), b"")
                     for path in current.glob("*.cproj"):
                         if task and task.isInterruptionRequested():
                             return
@@ -312,9 +388,10 @@ class ProjectStore:
             revision = self.revision(path)
             if revision is None:
                 continue
-            cached = self.cache.get(path)
-            if cached and cached[0] == revision and (lazy or cached[1].preview is not None):
-                items.append(cached[1])
+            cached = self._cached(path, revision)
+            if cached and (lazy or cached.preview is not None):
+                # 列表只持有元数据，避免已被淘汰的像素留在浏览器中。
+                items.append(updated(cached, preview=None) if lazy and cached.preview else cached)
                 continue
             settings = None
             preview = b""
@@ -333,29 +410,32 @@ class ProjectStore:
                             if thumb.width > 1024 or thumb.height > 1024:
                                 raise ValueError("缩略图尺寸异常")
                             size = thumb.size
-                        item = Project(path, revision[0] / 1e9, None, settings, size)
-                        self.cache[path] = revision, item
+                        item = Project(path, revision[0] / 1e9, None, settings, size, revision)
+                        self._remember(item)
                         items.append(item)
                         continue
                     preview = archive.read("preview.jpg")
                     with Image.open(BytesIO(preview)) as thumb:
                         if thumb.width > 1024 or thumb.height > 1024:
                             raise ValueError("缩略图尺寸异常")
-                        thumb.load()
+                        preview = thumb.convert("RGB").tobytes()
                         size = thumb.size
             except (OSError, BadZipFile, KeyError, RuntimeError, ValueError, Image.DecompressionBombError):
                 preview = b""
-            item = Project(path, revision[0] / 1e9, preview, settings, size)
-            self.cache[path] = revision, item
+            item = Project(path, revision[0] / 1e9, preview, settings, size, revision)
+            self._remember(item)
             items.append(item)
         return sorted(items, key=lambda p: p.modified, reverse=True)
 
     def thumbnail(self, item):
+        revision = self.revision(item.path)
+        if revision is None or (item.revision is not None and revision != item.revision):
+            return b""
         if item.preview is not None:
             return item.preview
-        cached = self.cache.get(item.path)
-        if cached and cached[1].preview is not None and self.revision(item.path) == cached[0]:
-            return cached[1].preview
+        cached = self._cached(item.path, revision)
+        if cached and cached.preview is not None:
+            return cached.preview
         try:
             with ZipFile(item.path) as archive:
                 if archive.getinfo("preview.jpg").file_size > 4 * 1024 * 1024:
@@ -364,17 +444,31 @@ class ProjectStore:
                 with Image.open(BytesIO(data)) as thumb:
                     if thumb.width > 1024 or thumb.height > 1024:
                         return b""
-                    thumb.load()
+                    if thumb.size != item.preview_size:
+                        return b""
+                    data = thumb.convert("RGB").tobytes()
         except (OSError, BadZipFile, KeyError, RuntimeError, ValueError, Image.DecompressionBombError):
+            data = b""
+        if self.revision(item.path) != revision:
             return b""
-        if cached and self.revision(item.path) == cached[0]:
-            self.cache[item.path] = cached[0], Project(item.path, item.modified, data, item.settings, item.preview_size)
+        self._remember(updated(item, preview=data, revision=revision))
         return data
 
-    def save(self, path, original, result, settings, *, replace=False, alpha=None, task=None, revision=None):
+    def save(self, path, original, result, settings, *, replace=False, alpha=None, task=None,
+             revision=None, reuse_original=False):
         if path.exists() and not replace:
             raise FileExistsError("此文件夹中已有同名项目，请换一个名称。")
+        if reuse_original and (not replace or revision is None or self.revision(path) != revision):
+            raise ValueError("项目已被外部修改，请另存版本。")
+        if result is None:
+            result = project_thumbnail(original, alpha, settings, task)
+            if result is None:
+                return
         preview = Image.fromarray(result)
+        if preview.mode == "RGBA":
+            background = Image.new("RGB", preview.size, "white")
+            background.paste(preview, mask=preview.getchannel("A"))
+            preview = background
         preview.thumbnail((400, 300))
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
             temp = Path(stream.name)
@@ -382,20 +476,30 @@ class ProjectStore:
             with ZipFile(temp, "w") as archive:
                 archive.writestr("settings.json", json.dumps(settings, ensure_ascii=False))
                 with archive.open("original.png", "w") as stream:
-                    image = Image.fromarray(original)
-                    if alpha is not None:
-                        image.putalpha(Image.fromarray(alpha))
-                    image.save(stream, format="PNG", compress_level=3)
+                    if reuse_original:
+                        # 已有项目只更新参数和封面，保留原始 PNG 字节。
+                        try:
+                            with ZipFile(path) as previous, previous.open("original.png") as source:
+                                shutil.copyfileobj(source, stream)
+                        except (BadZipFile, KeyError, RuntimeError) as error:
+                            raise ValueError("原图已损坏，请另存版本。") from error
+                    else:
+                        image = Image.fromarray(original)
+                        if alpha is not None:
+                            image.putalpha(Image.fromarray(alpha))
+                        image.save(stream, format="PNG", compress_level=3)
                 with archive.open("preview.jpg", "w") as stream:
                     preview.save(stream, format="JPEG", quality=88)
             if task and task.isInterruptionRequested():
                 return
             if replace:
-                if task and self.revision(path) != revision:
+                if (task or revision is not None) and self.revision(path) != revision:
                     raise ValueError("项目已被外部修改，请另存版本。")
                 os.replace(temp, path)
             else:
                 os.rename(temp, path)
+            with self._cache_lock:
+                self._drop(path)
             if task:
                 task.committed = True
         finally:
@@ -409,6 +513,7 @@ class ProjectStore:
             shutil.copyfile(source, temp)
             self.load(temp)
             os.rename(temp, destination)
+            self._invalidate(destination)
         finally:
             temp.unlink(missing_ok=True)
 
@@ -436,7 +541,7 @@ class ProjectStore:
                 if archive.getinfo("original.png").file_size > 512 * 1024 * 1024:
                     raise ValueError("原图文件过大")
                 with Image.open(BytesIO(archive.read("original.png"))) as image:
-                    rgb = image.convert("RGBA" if "A" in image.getbands() else "RGB")
+                    rgb = image.convert("RGBA" if "A" in image.getbands() or "transparency" in image.info else "RGB")
         except (BadZipFile, KeyError, TypeError, ValueError, RuntimeError,
                 Image.DecompressionBombError) as error:
             raise ValueError("项目文件已损坏或版本不兼容。") from error

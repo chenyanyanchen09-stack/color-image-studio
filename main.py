@@ -2,842 +2,24 @@
 import sys
 import ctypes
 from ctypes import wintypes
-import os
-import tempfile
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageOps, ImageCms
-from io import BytesIO
+from PIL import Image, ImageCms
 from PyQt5 import QtCore as core, QtGui as gui, QtWidgets as qt
 
 from colors import SPACES, pixels, split, process_rgb
-from navigation import FolderPage, ImagePage, Navigation, PageZoom, PopupMenu, recent_pages
+from navigation import FolderPage, ImagePage, Navigation, PageZoom, PopupMenu, icon_canvas, recent_pages
 from project_browser import Browser, FolderFlyout, SaveProject, Sheet, ask, notice, new_folder
-from project_store import ProjectStore, available_name, valid_name, RATIOS, crop_frame
+from project_store import ProjectStore, available_name, valid_name
+from editor_widgets import (AdjustmentValue, ColorSlider, FileLabel, Histogram, ImageInfoButton,
+                            Preview, RatioDialog, card, choices, label, tool_icon)
+from image_pipeline import crop_frame, decode_image, export_image, prepare_image, thumbnail, with_alpha
+from preview_jobs import PreviewQueue
+from panel_dock import PanelDock
+from styles import STYLE, TITLE_STYLE, LayoutMetrics, scaled_style, PANEL_SCROLL_STYLE, FLOATING_PANEL_STYLE
 
 Qt = core.Qt
-STYLE = """
-QWidget {background:#fafafa;color:#24262e;font:14px 'Microsoft YaHei';}
-QFrame#card, QFrame#card QLabel, QSlider, QWidget#channels, QWidget#page {background:#fafafa;}
-QFrame#card {border:0;}
-QLabel#grip {color:#30323b;font-size:15px;font-weight:bold;padding:6px 0;}
-QLabel#grip:hover {color:#d34a36;}
-QLabel#heading {font-size:14px;font-weight:normal;color:#252731;}
-QLabel#hint {color:#747989;font-size:13px;}
-QLabel#file {color:#393d48;font-size:14px;padding:0 4px;}
-QFrame#card QLabel#photo {background:#f2f3f5;color:#717684;border:1px solid #eaebee;border-radius:8px;}
-QPushButton {background:#fcfcfd;border:1px solid #e2e3e7;border-radius:16px;padding:5px 14px;}
-QPushButton:hover {background:#edeff2;border-color:#d8dadd;}
-QPushButton:pressed {background:#e7e8ec;}
-QPushButton#open {font:20px Arial;padding:0;border-radius:14px;}
-QPushButton#choice {border-radius:16px;padding:6px 1px;font-size:13px;background:white;border-color:#e2e3e8;}
-QPushButton#view {border-radius:14px;padding:5px 5px;font-size:13px;}
-QPushButton#choice:hover {background:#f1f1f4;}
-QPushButton#step {padding:0;font-size:18px;border-radius:14px;background:transparent;border-color:#e2e3e7;}
-QPushButton#step:hover {background:#eeeff2;}
-QPushButton#step:pressed {background:#ffebe7;color:#d13d2a;}
-QFrame#segments {background:#f1f2f4;border-radius:15px;}
-QPushButton#segment {background:transparent;border:1px solid transparent;color:#626977;border-radius:12px;padding:5px 0;font-size:13px;}
-QPushButton#segment:hover {background:#e2e4e9;}
-QPushButton#segment:checked {background:#ffffff;color:#d13d2a;border-color:#f5d9d3;}
-QPushButton#choice:checked {background:#ffede9;border-color:#ffd6cf;color:#c93f2c;}
-QPushButton:checked, QPushButton#choice:checked {background:#ffede9;border-color:#ffd6cf;color:#c93f2c;}
-QPushButton#reset {border-radius:14px;padding:4px 12px;font-size:13px;}
-QPushButton#reset::menu-indicator {width:0;}
-QPushButton#rail {background:transparent;border:1px solid transparent;border-radius:17px;padding:0;}
-QPushButton#rail:hover {background:#eeeff2;border-color:#e3e4e8;}
-QPushButton#rail:checked {background:#ffede9;border-color:#ffd6cf;}
-QPushButton#imageInfo {background:transparent;border:none;border-radius:14px;padding:0;}
-QPushButton#imageInfo:hover {background:#eceef2;}
-QPushButton#imageInfo:pressed {background:#e1e4ea;}
-QPushButton#imageInfo:focus {border:1px solid #aeb5c2;}
-QPushButton#windowButton {background:transparent;border:0;border-radius:13px;padding:0;color:#676d7a;font:19px Arial;}
-QPushButton#windowButton:hover {background:#edeff3;color:#c34b39;}
-QPushButton#windowButton:pressed {background:#ffe6e0;}
-QPushButton#panelAction {background:transparent;border:1px solid transparent;border-radius:14px;padding:0;}
-QPushButton#panelAction:hover {background:#e9ecf1;}
-QPushButton#panelAction:pressed {background:#ffe9e4;}
-QPushButton#panelAction:focus {border-color:#adb4c1;}
-QLineEdit, QComboBox {background:white;border:1px solid #dedfe4;border-radius:16px;padding:6px 12px;}
-QLineEdit:focus {border-color:#f27865;}
-QMenu {background:#ffffff;border:1px solid #e3e4e8;border-radius:12px;padding:6px;}
-QMenu::item {padding:8px 26px 8px 14px;border-radius:8px;}
-QMenu::item:selected {background:#eff0f3;color:#24262e;}
-QMenu::separator {height:1px;background:#e4e5e9;margin:4px;}
-QSpinBox {background:white;border:1px solid #e0e1e6;border-radius:15px;padding:3px;}
-QSpinBox:focus {border-color:#f27865;}
-QPushButton#primary {background:#ffede9;color:#bc3827;border-color:#f9cfc6;}
-QPushButton#primary:hover {background:#ffdfd8;border-color:#f5b2a6;}
-QPushButton:disabled {background:#f3f3f5;color:#9b9da7;border-color:#e7e7eb;}
-QWidget#editorTools QPushButton {border-radius:16px;padding:0 14px;font-size:14px;}
-QWidget#editorTools QPushButton#history {padding:0;font-size:20px;}
-QWidget#editorTools QPushButton#primary:disabled {background:#fff3f0;color:#b78279;border-color:#f4dcd7;}
-QSlider::groove:horizontal {background:#dedfe5;height:4px;border-radius:2px;}
-QSlider::sub-page:horizontal {background:#ed7966;border-radius:2px;}
-QSlider::handle:horizontal {background:white;border:1px solid #a5a9b3;width:14px;margin:-6px 0;border-radius:7px;}
-QFrame#separator {background:#e1e2e7;max-height:1px;}
-"""
-
-
-def tool_icon(name):
-    icon = gui.QIcon()
-    for state, color in [(gui.QIcon.Off, "#585e6b"), (gui.QIcon.On, "#d64b36")]:
-        image = gui.QPixmap(18, 18)
-        image.fill(Qt.transparent)
-        painter = gui.QPainter(image)
-        painter.setRenderHint(gui.QPainter.Antialiasing)
-        painter.setPen(gui.QPen(gui.QColor(color), 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        if name == "editor":
-            painter.drawRoundedRect(2, 4, 12, 12, 3, 3)
-            painter.drawLine(7, 11, 15, 3)
-            painter.drawLine(7, 11, 10, 11)
-            painter.drawLine(10, 11, 17, 4)
-        elif name == "folder":
-            painter.drawPolyline(gui.QPolygon([core.QPoint(x, y) for x, y in
-                                 [(2, 14), (2, 3), (7, 3), (9, 5), (16, 5), (16, 14), (2, 14)]]))
-        elif name == "down":
-            painter.drawLine(4, 7, 9, 12)
-            painter.drawLine(9, 12, 14, 7)
-        elif name == "right":
-            painter.drawLine(7, 4, 12, 9)
-            painter.drawLine(12, 9, 7, 14)
-        elif name == "histogram":
-            for x, y in [(3, 9), (7, 4), (11, 7), (15, 2)]:
-                painter.drawLine(x, y, x, 15)
-        elif name == "split":
-            painter.drawRoundedRect(2, 3, 14, 12, 2, 2)
-            painter.drawLine(9, 1, 9, 17)
-        else:
-            painter.drawEllipse(2, 2, 10, 10)
-            painter.drawLine(11, 11, 16, 16)
-        painter.end()
-        icon.addPixmap(image, gui.QIcon.Normal, state)
-    return icon
-
-
-def label(text, style=""):
-    widget = qt.QLabel(text)
-    widget.setObjectName(style)
-    return widget
-
-
-def card():
-    panel = qt.QFrame()
-    panel.setObjectName("card")
-    layout = qt.QVBoxLayout(panel)
-    layout.setContentsMargins(8, 6, 8, 8)
-    layout.setSpacing(6)
-    return panel, layout
-
-
-class ImageInfoButton(qt.QPushButton):
-    def __init__(self):
-        super().__init__()
-        self.setObjectName("imageInfo")
-        self.setFixedSize(28, 28)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setAccessibleName("原图信息")
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        # 使用当前画布的缩放比例绘制线条，避免放大位图时出现模糊。
-        painter = gui.QPainter(self)
-        painter.setRenderHint(gui.QPainter.Antialiasing)
-        painter.translate(self.width() / 2, self.height() / 2)
-        color = gui.QColor("#585e6b")
-        painter.setPen(gui.QPen(color, 1.55, Qt.SolidLine, Qt.RoundCap))
-        painter.drawEllipse(core.QPointF(), 7.5, 7.5)
-        painter.drawLine(core.QPointF(0, -0.4), core.QPointF(0, 3.6))
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(color)
-        painter.drawEllipse(core.QPointF(0, -3.35), 1.1, 1.1)
-
-
-class PanelActionButton(qt.QPushButton):
-    def __init__(self):
-        super().__init__()
-        self.setObjectName("panelAction")
-        self.setFixedSize(28, 28)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setFocusPolicy(Qt.TabFocus)
-        self.symbol = None
-
-    def set_symbol(self, symbol, description):
-        if self.symbol != symbol:
-            self.symbol = symbol
-            self.setToolTip(description)
-            self.setAccessibleName(description)
-            self.update()
-
-    def paintEvent(self, event):
-        super().paintEvent(event)
-        painter = gui.QPainter(self)
-        painter.setRenderHint(gui.QPainter.Antialiasing)
-        painter.translate(self.width() / 2, self.height() / 2)
-        color = gui.QColor("#c64d39" if self.isDown() else "#505865")
-        painter.setPen(gui.QPen(color, 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
-        if self.symbol in ("single", "dual"):
-            painter.drawRoundedRect(core.QRectF(-7.5, -6.5, 15, 13), 2.5, 2.5)
-            if self.symbol == "dual":
-                painter.drawLine(core.QPointF(0, -6.5), core.QPointF(0, 6.5))
-            else:
-                painter.drawLine(core.QPointF(-7.5, 0), core.QPointF(7.5, 0))
-        else:
-            if self.symbol == "bottom":
-                painter.rotate(90)
-            painter.drawLine(7, -7, 7, 7)
-            painter.drawLine(-7, 0, 3, 0)
-            painter.drawPolyline(gui.QPolygonF([core.QPointF(-1, -4), core.QPointF(3, 0),
-                                                core.QPointF(-1, 4)]))
-
-
-class FileLabel(qt.QLabel):
-    def setText(self, text):
-        self.full_text = text
-        super().setText(self.fontMetrics().elidedText(text, Qt.ElideMiddle, self.width() - 8))
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.setText(self.full_text)
-
-
-class RatioDialog(Sheet):
-    def __init__(self, studio):
-        super().__init__(studio, "宽高比", 406)
-        self.setStyleSheet(STYLE + self.styleSheet())
-        self.content.setContentsMargins(18, 14, 18, 16)
-        self.content.setSpacing(6)
-        self.studio = studio
-        self.ratio = studio.ratio
-        self.preview = qt.QLabel()
-        self.preview.setFixedSize(344, 166)
-        self.preview.setAlignment(Qt.AlignCenter)
-        self.preview.setStyleSheet("background:#f2f3f5;border:1px solid #eaebee;border-radius:10px;")
-        self.content.addWidget(self.preview)
-        row = qt.QHBoxLayout()
-        self.content.addLayout(row)
-        self.slider = ColorSlider(Qt.Horizontal)
-        self.slider.setAccessibleName("宽高比")
-        self.slider.setRange(-1, len(RATIOS) - 1)
-        self.slider.setFixedHeight(30)
-        self.slider.setToolTip("拖动或用方向键选择画幅")
-        self.slider.setValue(RATIOS.index(self.ratio) if self.ratio else -1)
-        self.slider.valueChanged.connect(self.select_ratio)
-        row.addWidget(self.slider, 1)
-        self.shape = qt.QLabel()
-        self.shape.setFixedSize(28, 28)
-        row.addWidget(self.shape)
-        self.value = label("")
-        self.value.setStyleSheet("background:#ffede9;color:#bc3827;border-radius:13px;")
-        self.value.setFixedSize(58, 26)
-        self.value.setAlignment(Qt.AlignCenter)
-        row.addWidget(self.value)
-        self.details = label("", "hint")
-        self.content.addWidget(self.details)
-        buttons = self.buttons("应用", default=True)
-        reset = qt.QPushButton("原始比例")
-        reset.clicked.connect(lambda: self.slider.setValue(-1))
-        buttons.insertWidget(0, reset)
-        buttons.itemAt(buttons.count() - 1).widget().setObjectName("primary")
-        for button in self.findChildren(qt.QPushButton):
-            button.setCursor(Qt.PointingHandCursor)
-            if button.objectName() != "close":
-                button.setFixedHeight(32)
-        self.update_preview()
-
-    def select_ratio(self, index):
-        self.ratio = RATIOS[index] if index >= 0 else None
-        self.update_preview()
-
-    def update_preview(self):
-        frame = crop_frame(self.studio.original, self.ratio)
-        height, width = frame.shape[:2]
-        thumb = crop_frame(self.studio.full_thumbnail, self.ratio)
-        h, w = thumb.shape[:2]
-        image = gui.QImage(thumb.tobytes(), w, h, w * 3, gui.QImage.Format_RGB888)
-        self.preview.setPixmap(gui.QPixmap.fromImage(image).scaled(
-            self.preview.size() - core.QSize(16, 16), Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        self.value.setText(self.ratio or "原图")
-        shape = gui.QPixmap(28, 28)
-        shape.fill(Qt.transparent)
-        painter = gui.QPainter(shape)
-        painter.setRenderHint(gui.QPainter.Antialiasing)
-        painter.setPen(gui.QPen(gui.QColor("#747989"), 1.5))
-        units = tuple(map(int, self.ratio.split(":"))) if self.ratio else (width, height)
-        size = core.QSize(*units).scaled(22, 22, Qt.KeepAspectRatio)
-        rect = qt.QStyle.alignedRect(Qt.LeftToRight, Qt.AlignCenter, size, shape.rect())
-        painter.drawRoundedRect(rect, 2, 2)
-        painter.end()
-        self.shape.setPixmap(shape)
-        status = "居中裁切" if self.ratio else "原始比例"
-        self.details.setText(f"{status} · 输出 {width} × {height}")
-
-
-class ResizeGrip(qt.QWidget):
-    def __init__(self, parent, edges=Qt.RightEdge | Qt.BottomEdge):
-        super().__init__(parent)
-        self.edges = edges
-        self.origin = None
-        self.corner = bool(edges & (Qt.LeftEdge | Qt.RightEdge) and edges & (Qt.TopEdge | Qt.BottomEdge))
-        if self.corner:
-            diagonal = bool(edges & Qt.LeftEdge) == bool(edges & Qt.TopEdge)
-            self.setCursor(Qt.SizeFDiagCursor if diagonal else Qt.SizeBDiagCursor)
-        else:
-            self.setCursor(Qt.SizeHorCursor if edges & (Qt.LeftEdge | Qt.RightEdge) else Qt.SizeVerCursor)
-        self.setToolTip("拖动调整窗口大小")
-        self.setStyleSheet("background:transparent;")
-        self.setAttribute(Qt.WA_NoSystemBackground)
-        self.align()
-
-    def align(self):
-        size = self.parentWidget().size()
-        w = h = 18 if self.corner else 6
-        x = size.width() - w if self.edges & Qt.RightEdge else 0
-        y = size.height() - h if self.edges & Qt.BottomEdge else 0
-        if not self.edges & (Qt.LeftEdge | Qt.RightEdge):
-            x, w = 18, size.width() - 36
-        if not self.edges & (Qt.TopEdge | Qt.BottomEdge):
-            y, h = 18, size.height() - 36
-        self.setGeometry(x, y, w, h)
-        self.raise_()
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.origin = event.globalPos()
-            self.initial = self.parentWidget().geometry()
-            event.accept()
-
-    def mouseMoveEvent(self, event):
-        if self.origin is None or not event.buttons() & Qt.LeftButton:
-            return
-        window = self.parentWidget()
-        rect = core.QRect(self.initial)
-        delta = event.globalPos() - self.origin
-        if self.edges & Qt.LeftEdge:
-            rect.setLeft(min(rect.left() + delta.x(), rect.right() - window.minimumWidth() + 1))
-        if self.edges & Qt.RightEdge:
-            rect.setWidth(max(window.minimumWidth(), rect.width() + delta.x()))
-        if self.edges & Qt.TopEdge:
-            rect.setTop(min(rect.top() + delta.y(), rect.bottom() - window.minimumHeight() + 1))
-        if self.edges & Qt.BottomEdge:
-            rect.setHeight(max(window.minimumHeight(), rect.height() + delta.y()))
-        window.setGeometry(rect)
-        event.accept()
-
-    def mouseReleaseEvent(self, event):
-        self.origin = None
-
-    def paintEvent(self, event):
-        if self.edges != (Qt.RightEdge | Qt.BottomEdge):
-            return
-        painter = gui.QPainter(self)
-        painter.setRenderHint(gui.QPainter.Antialiasing)
-        painter.setPen(gui.QPen(gui.QColor("#a5aab7"), 1.2, Qt.SolidLine, Qt.RoundCap))
-        for length in (4, 8):
-            painter.drawLine(14 - length, 14, 14, 14 - length)
-
-
-class DockHandle(qt.QWidget):
-    def __init__(self, studio):
-        super().__init__(studio.editor)
-        self.studio = studio
-        self.start = None
-        self.setAttribute(Qt.WA_NoSystemBackground)
-        self.setToolTip("拖动调整面板大小，双击恢复默认尺寸")
-        self.hide()
-
-    def align(self):
-        studio = self.studio
-        if studio.panel.parentWidget() is not studio.editor:
-            self.hide()
-            return
-        rect = studio.panel.geometry()
-        right = studio.dock_side == "right"
-        self.setCursor(Qt.SizeHorCursor if right else Qt.SizeVerCursor)
-        if right:
-            self.setGeometry(rect.left() - 6, rect.top(), 13, rect.height())
-        else:
-            self.setGeometry(rect.left(), rect.top() - 6, rect.width(), 13)
-        self.show()
-        self.raise_()
-
-    def paintEvent(self, event):
-        painter = gui.QPainter(self)
-        active = self.underMouse() or self.start is not None
-        painter.setPen(gui.QPen(gui.QColor("#ef806c" if active else "#e1e3e8"), 2 if active else 1))
-        if self.studio.dock_side == "right":
-            painter.drawLine(6, 0, 6, self.height())
-        else:
-            painter.drawLine(0, 6, self.width(), 6)
-
-    def enterEvent(self, event):
-        self.update()
-
-    def leaveEvent(self, event):
-        self.update()
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.start = event.globalPos()
-            self.size_at_press = self.studio.panel.size()
-            self.update()
-
-    def mouseMoveEvent(self, event):
-        if self.start is None or not event.buttons() & Qt.LeftButton:
-            return
-        delta = (self.start - event.globalPos()) / (self.studio.page_zoom.slider.value() / 100)
-        if self.studio.dock_side == "right":
-            self.studio.right_width = self.size_at_press.width() + delta.x()
-        else:
-            self.studio.bottom_height = self.size_at_press.height() + delta.y()
-        self.studio.resize_dock()
-
-    def mouseReleaseEvent(self, event):
-        self.start = None
-        self.update()
-
-    def mouseDoubleClickEvent(self, event):
-        if self.studio.dock_side == "right":
-            self.studio.right_width = None
-        else:
-            self.studio.bottom_height = None
-        self.studio.resize_dock()
-
-
-class PanelGrip(qt.QLabel):
-    # 吸附与脱离使用不同阈值，避免在边界上反复切换。
-    reach = 130
-    snap = 48
-    release = 80
-
-    def __init__(self, studio):
-        super().__init__("⠿   操作面板")
-        self.studio = studio
-        self.setObjectName("grip")
-        self.setCursor(Qt.OpenHandCursor)
-        self.setToolTip("拖动分离面板，靠近右侧或底部归位")
-        self.start = None
-        self.snapped = False
-        self.side = None
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton and not self.studio.returning:
-            self.start = event.globalPos()
-            self.dragging = False
-            self.side = None
-            self.armed = self.studio.toolbox.isVisible()
-            self.snapped = False
-            origin = self.studio.toolbox.pos() if self.armed else self.studio.screen_point(self.studio.panel, core.QPoint())
-            self.offset = self.start - origin
-            self.setCursor(Qt.ClosedHandCursor)
-            event.accept()
-
-    def mouseMoveEvent(self, event):
-        if self.start is None or not event.buttons() & Qt.LeftButton:
-            return
-        if not self.dragging:
-            if (event.globalPos() - self.start).manhattanLength() < qt.QApplication.startDragDistance():
-                return
-            self.dragging = True
-        if not self.studio.toolbox.isVisible():
-            self.studio.detach_panel()
-            self.grabMouse()
-            self.offset += self.studio.toolbox.mapToGlobal(core.QPoint()) - self.studio.toolbox.pos()
-        self.follow(event.globalPos())
-        event.accept()
-
-    def follow(self, point):
-        box = self.studio.toolbox
-        position = point - self.offset
-        right = self.studio.dock_area("right")
-        bottom = self.studio.dock_area("bottom")
-        gap = right.right() + 1 - box.frameGeometry().width() - position.x()
-        # 使用鼠标在可见停靠区内的位置，允许从任意位置抓住面板。
-        def distance_to(rect):
-            return max(0, rect.left() - point.x(), point.x() - rect.right(),
-                       rect.top() - point.y(), point.y() - rect.bottom())
-
-        right_distance = distance_to(right)
-        bottom_distance = distance_to(bottom)
-        bottom_gap = bottom.top() - point.y()
-        if not self.armed:
-            origin = right if self.studio.dock_side == "right" else bottom
-            self.armed = not origin.contains(point)
-            box.move(position)
-            return
-        distances = {"right": right_distance, "bottom": bottom_distance}
-        side = min(distances, key=distances.get)
-        if right.contains(point) and bottom.contains(point):
-            # 右下角重叠时，按距外侧边缘的距离选择方向。
-            side = "right" if right.right() - point.x() <= bottom.bottom() - point.y() else "bottom"
-        elif self.side and distances[self.side] < self.reach and distances[self.side] <= distances[side] + 20:
-            side = self.side
-        distance = distances[side]
-        self.snapped = distance <= (self.release if self.snapped and self.side == side else self.snap)
-        self.side = side
-        text = ("⠿   归位到右侧" if side == "right" else "⠿   归位到底部") if self.snapped else "⠿   操作面板"
-        if self.text() != text:
-            self.setText(text)
-        t = max(0.0, min(1.0, (self.reach - distance) / (self.reach - self.snap)))
-        strength = t * t * (3 - 2 * t)
-        # 保留鼠标与浮窗的相对位置，限制吸附位移，避免突然跳动。
-        delta = gap if side == "right" else bottom_gap
-        pull = round(max(-48, min(48, delta)) * strength)
-        position += core.QPoint(pull, 0) if side == "right" else core.QPoint(0, pull)
-        box.move(position)
-        self.studio.show_target(strength, side)
-
-    def mouseReleaseEvent(self, event):
-        if self.start is None:
-            return
-        if self.dragging and self.studio.toolbox.isVisible():
-            self.follow(event.globalPos())
-        self.start = None
-        self.releaseMouse()
-        event.accept()
-        self.setCursor(Qt.OpenHandCursor)
-        self.setText("⠿   操作面板")
-        if self.snapped and self.studio.toolbox.isVisible():
-            self.studio.dock_side = self.side
-            self.studio.return_panel()
-        else:
-            self.studio.target.hide()
-
-
-class AdjustmentValue(qt.QSpinBox):
-    def nudge(self, amount):
-        self.interpretText()
-        self.setValue(self.value() + amount)
-        self.lineEdit().deselect()
-
-
-class ColorSlider(qt.QSlider):
-    def mouseDoubleClickEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            event.accept()
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            option = qt.QStyleOptionSlider()
-            self.initStyleOption(option)
-            handle = self.style().subControlRect(qt.QStyle.CC_Slider, option,
-                                                  qt.QStyle.SC_SliderHandle, self)
-            span = self.width() - handle.width()
-            if handle.contains(event.pos()):
-                super().mousePressEvent(event)
-                return
-            position = event.x() - handle.width() // 2
-            self.setValue(qt.QStyle.sliderValueFromPosition(
-                self.minimum(), self.maximum(), position, span, option.upsideDown))
-        super().mousePressEvent(event)
-
-
-def choices(parent, layout, names, exclusive=True, segmented=False):
-    group = qt.QButtonGroup(parent)
-    group.setExclusive(exclusive)
-    row = qt.QHBoxLayout()
-    row.setSpacing(3 if segmented else 6)
-    for index, name in enumerate(names):
-        button = qt.QPushButton(name)
-        button.setCheckable(True)
-        button.setObjectName("segment" if segmented else "choice")
-        button.setCursor(Qt.PointingHandCursor)
-        group.addButton(button, index)
-        row.addWidget(button, 1)
-    if segmented:
-        track = qt.QFrame()
-        track.setObjectName("segments")
-        row.setContentsMargins(3, 3, 3, 3)
-        track.setLayout(row)
-        layout.addWidget(track)
-    else:
-        layout.addLayout(row)
-    return group
-
-
-class Histogram(qt.QWidget):
-    def __init__(self, parent):
-        super().__init__(parent, Qt.Tool | Qt.FramelessWindowHint | Qt.BypassGraphicsProxyWidget)
-        self.setWindowTitle("通道直方图")
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setMouseTracking(True)
-        self.series = []
-        self.hover = None
-        self.drag_offset = None
-        self.resize(436, 494)
-        self.title = label("通道直方图")
-        self.title.setParent(self)
-        self.title.setStyleSheet("font-size:16px;font-weight:600;background:transparent;")
-        self.title.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.readout = qt.QLabel(self)
-        self.readout.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.readout.setStyleSheet("background:#30323a;color:white;font-size:13px;"
-                                   "padding:5px 10px;border-radius:14px;")
-        self.readout.hide()
-        self.close_button = qt.QPushButton("×", self)
-        self.close_button.setObjectName("windowButton")
-        self.close_button.setAccessibleName("关闭直方图")
-        self.close_button.clicked.connect(self.close)
-        self.source = qt.QButtonGroup(self)
-        for i, text in enumerate(("当前结果", "原图")):
-            button = qt.QPushButton(text, self)
-            button.setObjectName("view")
-            button.setCheckable(True)
-            button.setCursor(Qt.PointingHandCursor)
-            self.source.addButton(button, i)
-        self.source.button(0).setChecked(True)
-        self.source.buttonClicked.connect(parent.update_histogram)
-        self.grip = ResizeGrip(self)
-        self.setCursor(Qt.ArrowCursor)
-
-    def resizeEvent(self, event):
-        self.title.setGeometry(18, 12, self.width() - 64, 28)
-        self.close_button.setGeometry(self.width() - 42, 12, 28, 28)
-        self.source.button(0).setGeometry(16, 49, 86, 30)
-        self.source.button(1).setGeometry(108, 49, 58, 30)
-        self.grip.align()
-
-    def plot(self, space, parts, names, source):
-        self.space = space
-        self.title.setText(space + " · 通道直方图")
-        self.source_text = source
-        self.series = [(name, np.bincount(pixels(part).ravel(), minlength=256))
-                       for name, part in zip(names, parts)]
-        self.hover = None
-        self.readout.hide()
-        self.setMinimumSize(388, 102 + 112 * len(self.series))
-        self.update()
-
-    def axes(self, name):
-        if name.endswith(" H"):
-            return "0°", "360°"
-        if self.space in ("HSI", "CMYK") and name != "调色图 · 亮度 Y":
-            return "0%", "100%"
-        return "0", "255"
-
-    def chart(self, index):
-        step = (self.height() - 102) // len(self.series)
-        return core.QRect(27, 121 + index * step, self.width() - 54, step - 61)
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton and event.y() < 46:
-            self.drag_offset = event.globalPos() - self.pos()
-
-    def mouseReleaseEvent(self, event):
-        self.drag_offset = None
-
-    def leaveEvent(self, event):
-        self.clear_hover()
-
-    def clear_hover(self):
-        if self.hover is not None:
-            self.update(self.chart(self.hover[0]))
-            self.hover = None
-            self.readout.hide()
-
-    def mouseMoveEvent(self, event):
-        if self.drag_offset is not None and event.buttons() & Qt.LeftButton:
-            self.move(event.globalPos() - self.drag_offset)
-            return
-        cursor = Qt.OpenHandCursor if event.y() < 46 else Qt.ArrowCursor
-        if self.cursor().shape() != cursor:
-            self.setCursor(cursor)
-        for index, (name, counts) in enumerate(self.series):
-            rect = self.chart(index)
-            if not rect.contains(event.pos()):
-                continue
-            bin_id = round((event.x() - rect.x()) * 255 / (rect.width() - 1))
-            if self.hover == (index, bin_id):
-                return
-            if self.hover is not None and self.hover[0] != index:
-                self.update(self.chart(self.hover[0]))
-            self.hover = index, bin_id
-            unit = self.axes(name)[1]
-            value = (f"{bin_id * 360 / 255:.1f}°" if unit == "360°" else
-                     f"{bin_id * 100 / 255:.1f}%" if unit == "100%" else str(bin_id))
-            self.readout.setText(f"{name}  {value}  ·  {counts[bin_id]:,} 像素")
-            self.readout.adjustSize()
-            x = min(event.x() + 12, self.width() - self.readout.width() - 8)
-            self.readout.move(max(8, x), rect.top() - self.readout.height() - 3)
-            self.readout.show()
-            self.readout.raise_()
-            self.update(rect)
-            return
-        self.clear_hover()
-
-    def paintEvent(self, event):
-        painter = gui.QPainter(self)
-        painter.setRenderHint(gui.QPainter.Antialiasing)
-        painter.setPen(gui.QColor("#dee1e7"))
-        painter.setBrush(gui.QColor("#fafafa"))
-        painter.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 15, 15)
-        if not self.series:
-            return
-        painter.setPen(gui.QColor("#6d7381"))
-        painter.drawText(170, 48, self.width() - 188, 32, Qt.AlignRight | Qt.AlignVCenter,
-                         f"{self.source_text} · {self.series[0][1].sum():,} 像素")
-        colors = {"R": "#e56a5a", "G": "#389978", "B": "#5985d5", "C": "#30a5b4",
-                  "M": "#ca639b", "Y": "#ba8734", "K": "#52586a", "Cr": "#dc7661", "Cb": "#628bcb"}
-        for index, (name, counts) in enumerate(self.series):
-            rect = self.chart(index)
-            card = rect.adjusted(-12, -30, 12, 27)
-            if not event.region().intersects(card):
-                continue
-            painter.setPen(gui.QColor("#e5e7ec"))
-            painter.setBrush(Qt.white)
-            painter.drawRoundedRect(card, 10, 10)
-            color = gui.QColor(colors.get(name.split()[-1], "#8581be"))
-            peak = counts.max()
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(color)
-            painter.drawEllipse(core.QPointF(rect.left() + 4, rect.top() - 14), 4, 4)
-            painter.setPen(gui.QColor("#30333e"))
-            painter.drawText(rect.left() + 15, rect.top() - 9, name)
-            painter.setPen(gui.QColor("#6d7381"))
-            painter.drawText(rect.left(), rect.top() - 27, rect.width(), 24,
-                             Qt.AlignRight | Qt.AlignVCenter, f"峰值 {peak:,}")
-            painter.setPen(gui.QColor("#eceef2"))
-            for fraction in (0, 0.5, 1):
-                y = rect.bottom() - round(fraction * (rect.height() - 1))
-                painter.drawLine(rect.left(), y, rect.right(), y)
-            painter.setPen(gui.QPen(color, 1.2))
-            painter.setRenderHint(gui.QPainter.Antialiasing, False)
-            for bin_id in np.flatnonzero(counts):
-                x = rect.left() + round(bin_id * (rect.width() - 1) / 255)
-                y = rect.bottom() - max(1, round(counts[bin_id] / peak * (rect.height() - 1)))
-                painter.drawLine(x, rect.bottom(), x, y)
-            painter.setRenderHint(gui.QPainter.Antialiasing)
-            if self.hover and self.hover[0] == index:
-                x = rect.left() + round(self.hover[1] * (rect.width() - 1) / 255)
-                painter.setPen(gui.QPen(gui.QColor("#6d7381"), 1, Qt.DashLine))
-                painter.drawLine(x, rect.top(), x, rect.bottom())
-            painter.setPen(gui.QColor("#6d7381"))
-            start, end = self.axes(name)
-            axis = core.QRect(rect.left(), rect.bottom() + 2, rect.width(), 22)
-            painter.drawText(axis, Qt.AlignLeft | Qt.AlignVCenter, start)
-            painter.drawText(axis, Qt.AlignRight | Qt.AlignVCenter, end)
-            if name.endswith((" Cr", " Cb")):
-                painter.drawText(axis, Qt.AlignCenter, "128 中性")
-
-
-class Preview(qt.QLabel):
-    def __init__(self, message):
-        super().__init__(message)
-        self.setObjectName("photo")
-        self.setAlignment(Qt.AlignCenter)
-        self.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Ignored)
-        self.source = None
-        self.original = None
-        self.divider = 0.5
-        self.divider_drag = None
-        self.lens = None
-        self.zoom = 2.0
-        self.pixel_scale = None
-        self.setMouseTracking(True)
-
-    def show_array(self, data):
-        height, width = data.shape[:2]
-        image = gui.QImage(data.tobytes(), width, height, width*3, gui.QImage.Format_RGB888)
-        self.source = gui.QPixmap.fromImage(image)
-        self.fit()
-
-    def fit(self):
-        if self.source:
-            if self.pixel_scale:
-                self.setPixmap(self.source.scaled(self.source.size() / self.pixel_scale, Qt.KeepAspectRatio, Qt.FastTransformation))
-            else:
-                self.setPixmap(self.source.scaled(self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
-
-    def image_rect(self):
-        pixmap = self.pixmap()
-        if not pixmap:
-            return core.QRect()
-        return qt.QStyle.alignedRect(Qt.LeftToRight, Qt.AlignCenter, pixmap.size(), self.rect())
-
-    def paintEvent(self, event):
-        if not self.source:
-            super().paintEvent(event)
-            return
-        rect = self.image_rect()
-        if rect.isEmpty():
-            return
-        painter = gui.QPainter(self)
-        painter.drawPixmap(rect, self.pixmap())
-        if self.original is not None:
-            x = rect.x() + round(self.divider * rect.width())
-            painter.save()
-            painter.setClipRect(rect.x(), rect.y(), x - rect.x(), rect.height())
-            painter.setRenderHint(gui.QPainter.SmoothPixmapTransform)
-            painter.drawPixmap(rect, self.original)
-            painter.restore()
-            x = min(x, rect.right())
-            # 双层细线兼顾明暗背景，线宽不随页面缩放而增加。
-            for color, width in [(gui.QColor(0, 0, 0, 95), 3), (gui.QColor(255, 255, 255, 235), 1)]:
-                pen = gui.QPen(color, width)
-                pen.setCosmetic(True)
-                painter.setPen(pen)
-                painter.drawLine(x, rect.top(), x, rect.bottom())
-        if self.lens is not None:
-            self.paint_lens(painter, rect)
-
-    def paint_lens(self, painter, rect):
-        u, v = self.lens
-        center = core.QPointF(rect.x() + u * rect.width(), rect.y() + v * rect.height())
-        radius = min(66, rect.width() // 3, rect.height() // 3)
-        if radius < 2:
-            return
-        path = gui.QPainterPath()
-        path.addEllipse(center, radius, radius)
-        painter.setRenderHint(gui.QPainter.Antialiasing)
-        painter.save()
-        painter.setClipPath(path)
-        painter.setClipRect(rect, Qt.IntersectClip)
-        painter.translate(center)
-        painter.scale(self.zoom, self.zoom)
-        painter.translate(-center)
-        painter.drawPixmap(rect, self.source)
-        painter.restore()
-        painter.setPen(gui.QPen(gui.QColor("#f2755e"), 2))
-        painter.drawPath(path)
-
-    def mousePressEvent(self, event):
-        if self.original is not None and event.button() == Qt.LeftButton:
-            rect = self.image_rect()
-            if rect.contains(event.pos()):
-                line = rect.left() + round(rect.width() * self.divider)
-                offset = event.x() - line
-                self.divider_drag = offset if abs(offset) <= 12 else 0
-                if not self.divider_drag:
-                    self.move_divider(event.x())
-                event.accept()
-                return
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event):
-        if self.original is not None and self.divider_drag is not None and event.buttons() & Qt.LeftButton:
-            self.move_divider(event.x() - self.divider_drag)
-            event.accept()
-            return
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton and self.divider_drag is not None:
-            self.move_divider(event.x() - self.divider_drag)
-            self.divider_drag = None
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-    def move_divider(self, x):
-        rect = self.image_rect()
-        if rect.width():
-            self.divider = max(0, min(1, (x - rect.x()) / rect.width()))
-            self.update()
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.fit()
 
 
 class FileTask(core.QThread):
@@ -854,6 +36,9 @@ class FileTask(core.QThread):
         self.cancelled = True
         self.requestInterruption()
 
+    def isInterruptionRequested(self):
+        return self.cancelled or super().isInterruptionRequested()
+
     def run(self):
         try:
             self.operation(self)
@@ -862,7 +47,18 @@ class FileTask(core.QThread):
 
 
 def run_task(parent, title, operation):
+    app = qt.QApplication.instance()
+    if getattr(app, "file_task", None) is not None:
+        return False
     task = FileTask(operation)
+    app.file_task = task
+    try:
+        return wait_for_task(parent, title, task)
+    finally:
+        app.file_task = None
+
+
+def wait_for_task(parent, title, task):
     dialog = Sheet(parent, title)
     dialog.setWindowModality(Qt.ApplicationModal)
     bar = qt.QProgressBar()
@@ -891,55 +87,18 @@ def run_task(parent, title, operation):
     return task.committed or not task.cancelled
 
 
-def export_image(task, path, fmt, original, alpha, settings, revision):
-    temp = None
-    try:
-        height, width = original.shape[:2]
-        result = np.empty_like(original)
-        rows = max(1, 500000 // width)
-        for start in range(0, height, rows):
-            if task.isInterruptionRequested():
-                return
-            part = slice(start, min(height, start + rows))
-            result[part] = process_rgb(original[part], settings)
-            task.progress.emit(80 * part.stop // height)
-        output = Image.fromarray(result)
-        if alpha is not None:
-            mask = Image.fromarray(alpha)
-            if fmt == "PNG":
-                output.putalpha(mask)
-            else:
-                background = Image.new("RGB", output.size, "white")
-                background.paste(output, mask=mask)
-                output = background
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-            temp = Path(stream.name)
-            output.save(stream, format=fmt)
-        task.progress.emit(90)
-        with Image.open(temp) as image:
-            if image.format != fmt or image.size != output.size:
-                raise ValueError("导出格式校验失败")
-            image.load()
-        if task.isInterruptionRequested():
-            return
-        if revision != ProjectStore.revision(path):
-            raise ValueError("目标文件已被修改，已停止导出。")
-        os.replace(temp, path)
-        task.committed = True
-    finally:
-        if temp:
-            temp.unlink(missing_ok=True)
-
-
-class Studio(qt.QWidget):
+class Studio(PanelDock, qt.QWidget):
+    BASE_SIZE = core.QSize(840, 420)
     run_task = staticmethod(run_task)
 
     def __init__(self, project_root=None):
         super().__init__()
         self.setWindowTitle("彩色图像处理系统")
-        self.setMinimumSize(840, 470)
+        self.scale = 1.0
+        self.setMinimumSize(self.BASE_SIZE)
         self.resize(1270, 760)
         self.setStyleSheet(STYLE)
+        self.page_view = None
         self.original = None
         self.alpha = None
         self.thumbnail = None
@@ -961,10 +120,26 @@ class Studio(qt.QWidget):
         self.dual_column = False
         self.autosave = qt.QCheckBox("自动保存")
         self.autosave.setChecked(True)
-        self.autosave.setToolTip("返回、切图或关闭时保存修改。导出图片单独执行。")
+        self.autosave.toggled.connect(self.update_save_status)
+        self.autosave.setToolTip("返回项目库、切图或关闭时保存修改。导出图片单独执行。")
         self.autosave.hide()
-        self.timer = core.QTimer(self, singleShot=True, interval=45)
-        self.timer.timeout.connect(self.refresh)
+        self.preview_queue = PreviewQueue(self)
+        self.timer = core.QTimer(self, singleShot=True, interval=16)
+        self.timer.setTimerType(Qt.PreciseTimer)
+        self.timer.timeout.connect(self.quick_preview)
+        self.settle_timer = core.QTimer(self, singleShot=True, interval=120)
+        self.settle_timer.timeout.connect(self.refresh)
+        self.quick_thumbnail = None
+        self.displayed_source = None
+        self.build_editor()
+        self.build_panel()
+        self.space_states = {}
+        self.active_space = None
+        self.set_space()
+        self.build_navigation()
+        self.editor.installEventFilter(self)
+
+    def build_editor(self):
         shell = qt.QHBoxLayout(self)
         shell.setContentsMargins(10, 0, 0, 0)
         shell.setSpacing(0)
@@ -996,6 +171,11 @@ class Studio(qt.QWidget):
         root = qt.QVBoxLayout(self.editor)
         root.setContentsMargins(14, 14, 20, 18)
         root.setSpacing(12)
+        self.build_rail_tools()
+        self.build_header(root)
+        self.build_previews(root)
+
+    def build_header(self, root):
         tools = qt.QWidget()
         tools.setObjectName("editorTools")
         header = self.header = qt.QHBoxLayout(tools)
@@ -1014,6 +194,7 @@ class Studio(qt.QWidget):
         self.pixel_button.setToolTip("原尺寸局部检查，拖动平移。再次点击适应画布。")
         self.pixel_button.toggled.connect(self.pixel_view)
         self.pixel_center = None
+        self.drag_position = None
         self.info.setMinimumWidth(0)
         self.info.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Preferred)
         self.info.setObjectName("file")
@@ -1036,6 +217,43 @@ class Studio(qt.QWidget):
         self.save_button.clicked.connect(self.save)
         self.save_button.setObjectName("primary")
         self.save_button.setEnabled(False)
+        header.addSpacing(4)
+        self.undo_button = qt.QPushButton("↶")
+        self.redo_button = qt.QPushButton("↷")
+        for button, text, action in [(self.undo_button, "撤销 (Ctrl+Z)", self.undo),
+                                     (self.redo_button, "重做 (Ctrl+Y)", self.redo)]:
+            button.setToolTip(text)
+            button.setFixedSize(32, 32)
+            button.setObjectName("history")
+            button.setCursor(Qt.PointingHandCursor)
+            button.clicked.connect(action)
+            button.setEnabled(False)
+            header.addWidget(button)
+        header.addStretch()
+        self.project_button = qt.QPushButton("保存项目")
+        self.project_button.setToolTip("保存当前项目，已有项目会更新 (Ctrl+S)")
+        self.project_button.setEnabled(False)
+        self.project_button.clicked.connect(self.save_project)
+        header.addWidget(self.project_button)
+        self.version_button = qt.QPushButton("另存当前编辑")
+        self.version_button.setToolTip("保留已有项目，将当前图片和参数保存为新项目")
+        self.version_button.clicked.connect(self.save_as)
+        self.version_button.hide()
+        header.addWidget(self.version_button)
+        self.project_shortcut = qt.QShortcut(gui.QKeySequence.Save, self)
+        self.project_shortcut.activated.connect(self.project_button.click)
+        self.save_button.setToolTip("导出原尺寸图片")
+        header.addWidget(self.save_button)
+        for button in (self.project_button, self.version_button, self.save_button):
+            button.setFixedHeight(32)
+            button.setCursor(Qt.PointingHandCursor)
+        rule = qt.QFrame()
+        rule.setObjectName("separator")
+        rule.setFixedHeight(1)
+        root.addWidget(rule)
+
+    def build_rail_tools(self):
+        rail = self.rail
         self.histogram = Histogram(self)
         self.hist_button = qt.QPushButton()
         self.hist_button.setObjectName("rail")
@@ -1076,44 +294,12 @@ class Studio(qt.QWidget):
         self.folder_row.addWidget(self.folder_toggle)
         rail.addLayout(self.folder_row)
         rail.addStretch()
-        header.addSpacing(4)
-        self.undo_button = qt.QPushButton("↶")
-        self.redo_button = qt.QPushButton("↷")
-        for button, text, action in [(self.undo_button, "撤销 (Ctrl+Z)", self.undo),
-                                     (self.redo_button, "重做 (Ctrl+Y)", self.redo)]:
-            button.setToolTip(text)
-            button.setFixedSize(32, 32)
-            button.setObjectName("history")
-            button.setCursor(Qt.PointingHandCursor)
-            button.clicked.connect(action)
-            button.setEnabled(False)
-            header.addWidget(button)
-        header.addStretch()
-        self.project_button = qt.QPushButton("保存项目")
-        self.project_button.setToolTip("保存当前项目，已有项目会更新 (Ctrl+S)")
-        self.project_button.setEnabled(False)
-        self.project_button.clicked.connect(self.save_project)
-        header.addWidget(self.project_button)
-        self.version_button = qt.QPushButton("另存当前编辑")
-        self.version_button.setToolTip("保留已有项目，将当前图片和参数保存为新项目")
-        self.version_button.clicked.connect(self.save_as)
-        self.version_button.hide()
-        header.addWidget(self.version_button)
-        self.project_shortcut = qt.QShortcut(gui.QKeySequence.Save, self)
-        self.project_shortcut.activated.connect(self.project_button.click)
-        self.save_button.setToolTip("导出原尺寸图片")
-        header.addWidget(self.save_button)
-        for button in (self.project_button, self.version_button, self.save_button):
-            button.setFixedHeight(32)
-            button.setCursor(Qt.PointingHandCursor)
-        rule = qt.QFrame()
-        rule.setObjectName("separator")
-        rule.setFixedHeight(1)
-        root.addWidget(rule)
+
+    def build_previews(self, root):
         body = self.body = qt.QHBoxLayout()
         body.setSpacing(8)
         root.addLayout(body, 1)
-        self.before = Preview("点击右上角 + 打开图片，或按 Ctrl+V 粘贴")
+        self.before = Preview("打开图片  ·  Ctrl+O\n也可拖入图片或按 Ctrl+V 粘贴")
         self.after = Preview("")
         self.caption = label("处理结果", "heading")
         self.caption.setMinimumWidth(0)
@@ -1126,10 +312,10 @@ class Studio(qt.QWidget):
                 row.addWidget(label("原图", "heading"))
                 row.addWidget(self.info, 1)
                 row.addWidget(self.info_button)
-                self.open_button = qt.QPushButton("+")
+                self.open_button = qt.QPushButton("打开图片")
                 self.open_button.setObjectName("open")
-                self.open_button.setFixedSize(30, 30)
-                self.open_button.setToolTip("打开本地图片")
+                self.open_button.setFixedHeight(30)
+                self.open_button.setToolTip("打开本地图片 (Ctrl+O)")
                 self.open_button.setAccessibleName("打开本地图片")
                 self.open_button.setCursor(Qt.PointingHandCursor)
                 self.open_button.clicked.connect(self.open_image)
@@ -1170,7 +356,6 @@ class Studio(qt.QWidget):
                     title = label("", "hint")
                     title.setAlignment(Qt.AlignCenter)
                     image = Preview("")
-                    image.installEventFilter(self)
                     tile.addWidget(title)
                     tile.addWidget(image, 1)
                     tiles.addLayout(tile, index // 2, index % 2)
@@ -1183,90 +368,8 @@ class Studio(qt.QWidget):
         self.previews = [self.before, self.after, self.reference, *(image for _, image in self.tiles)]
         for preview in self.previews:
             preview.installEventFilter(self)
-        panel, controls = card()
-        self.panel = panel
-        panel.setFixedWidth(self.docked_width())
-        body.addWidget(panel)
-        self.dock_handle = DockHandle(self)
-        panel.installEventFilter(self)
-        # 独立顶层窗口没有原生所有者，主窗口最小化后仍可从任务栏访问。
-        self.toolbox = qt.QDialog(None, Qt.Window | Qt.FramelessWindowHint)
-        self.toolbox.setAttribute(Qt.WA_TranslucentBackground)
-        self.toolbox.setStyleSheet(STYLE)
-        self.toolbox.setWindowTitle("操作面板")
-        self.toolbox.setModal(False)
-        self.tool_paste = qt.QShortcut(gui.QKeySequence.Paste, self.toolbox)
-        self.tool_paste.activated.connect(self.paste_image)
-        self.toolbox.setLayout(qt.QVBoxLayout())
-        self.toolbox.layout().setContentsMargins(0, 0, 0, 0)
-        self.toolbox.setMinimumSize(296, 210)
-        self.toolbox_grip = ResizeGrip(self.toolbox)
-        self.resize_grips = [self.toolbox_grip]
-        for edges in (Qt.LeftEdge, Qt.RightEdge, Qt.TopEdge, Qt.BottomEdge,
-                      Qt.TopEdge | Qt.LeftEdge, Qt.TopEdge | Qt.RightEdge, Qt.BottomEdge | Qt.LeftEdge):
-            self.resize_grips.append(ResizeGrip(self.toolbox, edges))
-        self.toolbox.finished.connect(self.attach_panel)
-        self.toolbox_save = qt.QShortcut(gui.QKeySequence.Save, self.toolbox)
-        self.toolbox_save.activated.connect(self.project_button.click)
-        app = qt.QApplication.instance()
-        app.screenRemoved.connect(self.ensure_toolbox_visible)
-        for screen in app.screens():
-            screen.availableGeometryChanged.connect(self.ensure_toolbox_visible)
-        title = qt.QHBoxLayout()
-        self.grip = PanelGrip(self)
-        title.addWidget(self.grip, 1)
-        self.returning = False
-        self.target = qt.QFrame(self.editor)
-        self.target.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.target.setObjectName("dockTarget")
-        self.target.setStyleSheet("QFrame#dockTarget {background:rgba(255,241,237,110);border:2px solid #f27865;border-radius:14px;}")
-        self.target_opacity = qt.QGraphicsOpacityEffect(self.target)
-        self.target.setGraphicsEffect(self.target_opacity)
-        self.target.hide()
-        self.dock_animation = core.QParallelAnimationGroup(self)
-        self.dock_move = core.QPropertyAnimation(self.toolbox, b"pos")
-        self.dock_fade = core.QPropertyAnimation(self.toolbox, b"windowOpacity")
-        for animation in (self.dock_move, self.dock_fade):
-            animation.setDuration(150)
-            animation.setEasingCurve(core.QEasingCurve.OutCubic)
-            self.dock_animation.addAnimation(animation)
-        self.dock_animation.finished.connect(self.toolbox.reject)
-        self.attach_button = PanelActionButton()
-        self.attach_button.clicked.connect(self.return_panel)
-        self.attach_button.hide()
-        self.layout_button = PanelActionButton()
-        self.layout_button.clicked.connect(self.switch_layout)
-        self.layout_button.hide()
-        title.addWidget(self.layout_button)
-        title.addWidget(self.attach_button)
-        self.position_button = qt.QPushButton("下方")
-        self.position_button.setObjectName("view")
-        self.position_button.setToolTip("切换操作面板位置")
-        self.position_button.clicked.connect(self.switch_dock)
-        title.addWidget(self.position_button)
-        controls.addLayout(title)
-        self.panel_scroll = qt.QScrollArea()
-        self.panel_scroll.setFrameShape(qt.QFrame.NoFrame)
-        self.panel_scroll.setWidgetResizable(True)
-        self.panel_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.panel_scroll.setMinimumSize(0, 0)
-        self.panel_scroll.setStyleSheet("""
-            QScrollArea {border:0;}
-            QScrollBar:vertical {width:8px;background:transparent;}
-            QScrollBar::handle:vertical {background:#c3c6cf;border-radius:4px;min-height:28px;}
-            QScrollBar::handle:vertical:hover {background:#9398a6;}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {height:0;}
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {background:transparent;}
-        """)
-        controls.addWidget(self.panel_scroll, 1)
-        content = qt.QWidget()
-        self.groups = qt.QBoxLayout(qt.QBoxLayout.TopToBottom, content)
-        self.groups.setContentsMargins(0, 0, 0, 0)
-        self.panel_scroll.setWidget(content)
-        self.adjustment_group = qt.QFrame()
-        self.adjustment_group.setObjectName("adjustmentGroup")
-        self.adjustments = qt.QVBoxLayout(self.adjustment_group)
-        self.groups.addWidget(self.adjustment_group)
+
+    def build_adjustments(self, title):
         controls = self.adjustments
         self.sliders = []
         self.values = []
@@ -1316,7 +419,7 @@ class Studio(qt.QWidget):
             slider.valueChanged.connect(value.setValue)
             value.valueChanged.connect(slider.setValue)
             slider.valueChanged.connect(self.schedule)
-            slider.sliderReleased.connect(self.record_edit)
+            slider.sliderReleased.connect(self.finish_adjustment)
             slider.setFixedHeight(22)
             controls.addWidget(slider)
             controls.addSpacing(2)
@@ -1348,6 +451,9 @@ class Studio(qt.QWidget):
         self.enhance.setToolTip("HSI 增加强度时可能裁剪亮部。启用后向白色过渡，降低饱和度。")
         self.enhance.toggled.connect(self.schedule)
         controls.addWidget(self.enhance)
+        self.build_channels()
+
+    def build_channels(self):
         self.divider = qt.QFrame()
         self.divider.setStyleSheet("background:#e1e2e7;")
         self.divider.setSizePolicy(qt.QSizePolicy.Expanding, qt.QSizePolicy.Expanding)
@@ -1389,14 +495,12 @@ class Studio(qt.QWidget):
         self.mode.buttonClicked.connect(self.set_mode)
         self.hint = label("", "hint")
         self.hint.setWordWrap(True)
+        self.hint.setToolTip("各阶段独立统计，同一像素可能在两个阶段均发生裁剪。"
+                             "快速预览和 1:1 模式仅统计当前计算区域。")
         controls.addWidget(self.hint)
         self.groups.addStretch()
-        self.layout_panel()
-        self.dock_handle.align()
-        self.toolbox.installEventFilter(self)
-        self.space_states = {}
-        self.active_space = None
-        self.set_space()
+
+    def build_navigation(self):
         self.browser = Browser(self)
         self.pages.addWidget(self.browser)
         self.page_zoom.changed.connect(self.browser.page_zoom.slider.setValue)
@@ -1412,168 +516,56 @@ class Studio(qt.QWidget):
         self.navigation.set_shortcuts_enabled(True)
         self.update_headers()
 
+    def px(self, value):
+        return round(value * self.scale)
+
+    def set_page_scale(self, scale):
+        if self.scale == scale:
+            return
+        previous = self.scale
+        self.scale = scale
+        self.setStyleSheet(scaled_style(STYLE, scale))
+        self.metrics.apply(scale)
+        self.panel_metrics.apply(scale)
+        self.panel_scroll.setStyleSheet(scaled_style(PANEL_SCROLL_STYLE, scale))
+        self.toolbox.setStyleSheet(scaled_style(STYLE, scale))
+        self.toolbox.setMinimumSize(self.px(296), self.px(210))
+        if self.panel.parentWidget() is self.toolbox:
+            self.panel.setStyleSheet(scaled_style(FLOATING_PANEL_STYLE, scale))
+            self.size_toolbox(self.toolbox.size() / previous)
+        else:
+            self.layout_panel()
+        self.folder_menu.update_scale()
+        self.browser.update_scale()
+        self.setMinimumSize(self.BASE_SIZE * scale)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.panel.parentWidget() is self.editor:
-            self.resize_dock()
-        self.update_headers()
+        self.folder_menu.update_size()
 
     def update_headers(self):
-        compact = (self.editor.width() - self.docked_width() < 630 and
+        compact = (self.editor.width() - self.docked_width() < self.px(630) and
                    self.panel.parentWidget() is self.editor and self.dock_side == "right")
-        narrow = self.editor.width() < 880
-        self.header.setSpacing(6 if narrow else 9)
+        narrow = self.editor.width() < self.px(880)
+        self.header.setSpacing(self.px(6 if narrow else 9))
         self.version_button.setText("另存版本" if narrow else "另存当前编辑")
-        self.ratio_button.setStyleSheet("padding:0 8px;" if narrow else "")
-        self.pixel_button.setStyleSheet("padding:0 8px;" if narrow else "")
+        padding = f"padding:0 {self.px(8)}px;" if narrow else ""
+        for button in (self.ratio_button, self.pixel_button):
+            if button.styleSheet() != padding:
+                button.setStyleSheet(padding)
         self.result_header.setDirection(qt.QBoxLayout.TopToBottom if compact else qt.QBoxLayout.LeftToRight)
         self.original_header.setFixedHeight(self.result_header.sizeHint().height())
-
-    def docked_width(self):
-        default = 252 if self.width() < 1024 else 268
-        limit = min(520, int(self.editor.width() * 0.42), self.editor.width() - 480)
-        return max(244, min(limit, default if self.right_width is None else self.right_width))
-
-    def docked_height(self):
-        limit = min(420, self.editor.height() // 2, self.editor.height() - 290)
-        return max(180, min(limit, 264 if self.bottom_height is None else self.bottom_height))
-
-    def resize_dock(self):
-        if self.dock_side == "right":
-            self.panel.setFixedWidth(self.docked_width())
-        else:
-            self.panel.setFixedHeight(self.docked_height())
-        self.update_headers()
-        self.editor.layout().activate()
-        self.dock_handle.align()
-
-    def switch_layout(self):
-        self.dual_column = self.groups.direction() != qt.QBoxLayout.LeftToRight
-        self.size_toolbox()
-
-    def size_toolbox(self):
-        self.toolbox.resize(core.QSize(620, 320) if self.dual_column else core.QSize(324, 540))
-        self.layout_panel()
-
-    def layout_panel(self):
-        floating = self.panel.parentWidget() is self.toolbox
-        width, height = self.toolbox.width(), self.toolbox.height()
-        bottom = not floating and self.dock_side == "bottom"
-        side_by_side = bottom or (floating and self.dual_column and width >= 580)
-        self.groups.setDirection(qt.QBoxLayout.LeftToRight if side_by_side else qt.QBoxLayout.TopToBottom)
-        self.groups.setStretch(0, int(side_by_side))
-        self.groups.setStretch(2, int(side_by_side))
-        self.groups.setStretch(3, int(not side_by_side))
-        self.groups.setSpacing(12 if side_by_side else 9)
-        maximum = qt.QWIDGETSIZE_MAX
-        self.divider.setMaximumSize(1 if side_by_side else maximum, maximum if side_by_side else 1)
-        margins = (12, 10, 12, 12) if floating else (12, 6, 4, 8)
-        self.panel.layout().setContentsMargins(*margins)
-        self.divider.setVisible(not floating)
-        for group in (self.adjustment_group, self.channel_group):
-            group.layout().setContentsMargins(*((10, 8, 10, 8) if floating else (0, 0, 0, 0)))
-        if floating:
-            if side_by_side:
-                self.layout_button.set_symbol("single", "切换为单栏")
-            else:
-                self.layout_button.set_symbol("dual", "切换为双栏")
-            self.attach_button.set_symbol(self.dock_side, "归位到右侧" if self.dock_side == "right" else "归位到底部")
-            self.grip.setText("⠿  面板" if width < 346 else "⠿   操作面板")
-            for grip in self.resize_grips:
-                grip.align()
-        spacing = 6
-        if floating:
-            baseline = 320 if side_by_side else 540
-            spacing = max(4, min(18, 6 + (height - baseline) // 14))
-        if bottom:
-            spacing = 3
-        self.adjustments.setSpacing(spacing)
-        self.channels.setSpacing(spacing)
-
-    def show_reset_menu(self):
-        if self.reset_menu.isVisible():
-            self.reset_menu.close()
-            return
-        self.position_reset_menu()
-
-    def position_reset_menu(self):
-        button = self.reset_button
-        floating = self.panel.parentWidget() is self.toolbox
-        top = button.rect().topRight()
-        bottom = button.rect().bottomRight()
-        if floating:
-            top, bottom = button.mapToGlobal(top), button.mapToGlobal(bottom)
-        else:
-            top, bottom = self.screen_point(button, top), self.screen_point(button, bottom)
-        area = (qt.QApplication.screenAt(bottom) or qt.QApplication.primaryScreen()).availableGeometry()
-        proxy = self.graphicsProxyWidget()
-        if proxy and not floating:
-            view = proxy.scene().views()[0].viewport()
-            bounds = core.QRect(view.mapToGlobal(core.QPoint()), view.size()).intersected(area)
-            if bounds.contains(bottom):
-                area = bounds
-        size = self.reset_menu.sizeHint()
-        x = max(area.left(), min(bottom.x() - size.width() + 1, area.right() - size.width() + 1))
-        y = bottom.y() + 5
-        if y + size.height() > area.bottom() + 1:
-            y = max(area.top(), top.y() - size.height() - 4)
-        point = core.QPoint(x, y)
-        if self.reset_menu.isVisible():
-            self.reset_menu.move(point)
-        else:
-            self.reset_menu.popup(point)
-
-    def switch_dock(self):
-        self.dock_side = "bottom" if self.dock_side == "right" else "right"
-        if self.toolbox.isVisible():
-            self.return_panel()
-        else:
-            self.place_panel()
-
-    def place_panel(self):
-        self.body.removeWidget(self.panel)
-        self.editor.layout().removeWidget(self.panel)
-        self.panel.setMinimumSize(0, 0)
-        self.panel.setMaximumSize(qt.QWIDGETSIZE_MAX, qt.QWIDGETSIZE_MAX)
-        bottom = self.dock_side == "bottom"
-        self.position_button.setText("右侧" if bottom else "下方")
-        if bottom:
-            self.editor.layout().addWidget(self.panel)
-            self.panel.setFixedHeight(self.docked_height())
-        else:
-            self.body.addWidget(self.panel)
-            self.panel.setFixedWidth(self.docked_width())
-        self.panel.setStyleSheet("")
-        self.layout_panel()
-        self.update_headers()
-        self.panel.show()
-        self.dock_handle.align()
+        self.info.setText(self.info.full_text)
 
     def toggle_histogram(self, visible):
         self.folder_menu.hist_label.hide()
+        self.histogram.setVisible(visible)
         if visible:
             self.update_histogram()
-        self.histogram.setVisible(visible)
 
     def update_histogram(self):
-        if self.thumbnail is None:
-            return
-        space = self.space.checkedButton().text()
-        names = list(SPACES[space])
-        data = self.pixel_region() if self.pixel_center is not None else self.thumbnail
-        source = "1:1 局部" if self.pixel_center is not None else "预览"
-        if self.histogram.source.checkedId():
-            parts = split(data, space)
-        elif self.mode.checkedId() == 1:
-            names = [self.channel.checkedButton().text()]
-            parts = [self.process(data)[:, :, 0] / 255]
-        else:
-            rgb = self.process(data)
-            parts = split(rgb, space)
-            if self.mode.checkedId() == 2 and len(parts) == 3:
-                names.append("调色图 · 亮度 Y")
-                parts.append(split(rgb, "YCrCb")[0])
-        self.histogram.plot(space, parts, names, source)
+        if self.original is not None:
+            self.refresh()
 
     def update_split(self, enabled):
         self.after.divider_drag = None
@@ -1608,6 +600,8 @@ class Studio(qt.QWidget):
         self.ratio = ratio
         self.frame = crop_frame(self.original, ratio)
         self.thumbnail = crop_frame(self.full_thumbnail, ratio)
+        self.quick_thumbnail = None
+        self.displayed_source = None
         self.ratio_button.setText(f"画幅 {ratio}" if ratio else "宽高比")
         if self.pixel_center is not None:
             height, width = self.frame.shape[:2]
@@ -1626,35 +620,64 @@ class Studio(qt.QWidget):
     def pixel_region(self):
         height, width = self.frame.shape[:2]
         views = [self.before, self.tiles[0][1] if self.mode.checkedId() == 2 else self.after]
-        scale = self.page_zoom.slider.value() / 100
+        scale = self.pixel_scale()
         w = min(width, max(1, int(min(v.width() for v in views) * scale)))
         h = min(height, max(1, int(min(v.height() for v in views) * scale)))
         x = max(0, min(width - w, self.pixel_center.x() - w // 2))
         y = max(0, min(height - h, self.pixel_center.y() - h // 2))
         self.pixel_origin = (x, y)
-        return self.frame[y:y+h, x:x+w]
+        data = self.frame[y:y+h, x:x+w]
+        if self.alpha is None:
+            return data
+        mask = crop_frame(self.alpha, self.ratio)
+        return with_alpha(data, mask[y:y+h, x:x+w])
+
+    def screen_point(self, widget, point):
+        return widget.mapToGlobal(point)
+
+    def visible_rect(self):
+        if self.page_view is None:
+            return self.rect()
+        viewport = self.page_view.scroll.viewport()
+        return core.QRect(self.mapFromGlobal(viewport.mapToGlobal(core.QPoint())),
+                          viewport.size()).intersected(self.rect())
+
+    def page_point(self, screen_position):
+        return self.mapFromGlobal(screen_position)
+
+    def pixel_scale(self):
+        return self.devicePixelRatioF()
 
     def eventFilter(self, obj, event):
         kind = event.type()
+        if obj is self.editor and kind == core.QEvent.Resize:
+            if self.panel.parentWidget() is self.editor:
+                self.resize_dock()
+            else:
+                self.update_headers()
         if kind in (core.QEvent.Move, core.QEvent.Resize) and obj in (
                 getattr(self, "reset_button", None), getattr(self, "toolbox", None), getattr(self, "panel", None)):
             self.reposition_reset_menu()
         if obj is getattr(self, "panel", None) and kind in (core.QEvent.Move, core.QEvent.Resize):
             self.dock_handle.align()
-        if isinstance(obj, Preview) and getattr(self, "pixel_center", None) is not None:
-            if kind == core.QEvent.MouseButtonPress and event.button() == Qt.LeftButton and obj.original is None:
-                self.pixel_drag = event.pos()
-                return True
-            if kind == core.QEvent.MouseMove and event.buttons() & Qt.LeftButton and obj.original is None:
-                delta = event.pos() - getattr(self, "pixel_drag", event.pos())
-                self.pixel_drag = event.pos()
-                height, width = self.frame.shape[:2]
-                pos = self.pixel_center - delta * (self.page_zoom.slider.value() / 100)
-                self.pixel_center = core.QPoint(max(0, min(width-1, pos.x())), max(0, min(height-1, pos.y())))
-                self.refresh()
-                return True
-            if kind == core.QEvent.Resize:
+        if isinstance(obj, Preview):
+            if kind == core.QEvent.Resize and self.pixel_center is not None:
                 self.schedule()
+            if kind == core.QEvent.MouseButtonRelease:
+                self.drag_position = None
+            if obj.original is None and self.pixel_center is not None:
+                if kind == core.QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                    self.drag_position = event.pos()
+                    return True
+                if kind == core.QEvent.MouseMove and self.drag_position is not None and event.buttons() & Qt.LeftButton:
+                    delta = event.pos() - self.drag_position
+                    height, width = self.frame.shape[:2]
+                    pos = self.pixel_center - delta * self.pixel_scale()
+                    self.pixel_center = core.QPoint(max(0, min(width - 1, pos.x())),
+                                                   max(0, min(height - 1, pos.y())))
+                    self.schedule()
+                    self.drag_position = event.pos()
+                    return True
         if kind == core.QEvent.Resize and obj is self.toolbox:
             self.layout_panel()
         if obj is self.histogram and kind == core.QEvent.Close:
@@ -1679,6 +702,7 @@ class Studio(qt.QWidget):
     def compare_original(self):
         if self.original is not None and self.results.currentIndex() != 2:
             self.results.setCurrentIndex(2)
+            self.reference.pixel_scale = self.pixel_scale() if self.pixel_center is not None else None
             self.reference.show_array(self.pixel_region() if self.pixel_center is not None else self.thumbnail)
             self.caption.setText("原图")
 
@@ -1687,127 +711,38 @@ class Studio(qt.QWidget):
         if self.original is not None:
             self.refresh()
 
-
-    def reposition_reset_menu(self):
-        if getattr(self, "reset_menu", None) and self.reset_menu.isVisible():
-            core.QTimer.singleShot(0, self.update_reset_anchor)
-
-    def update_reset_anchor(self):
-        if self.reset_menu.isVisible():
-            self.position_reset_menu()
-
-    def screen_point(self, widget, point):
-        proxy = self.graphicsProxyWidget()
-        if proxy is None:
-            return widget.mapToGlobal(point)
-        view = proxy.scene().views()[0]
-        scene_point = proxy.mapToScene(core.QPointF(widget.mapTo(self, point)))
-        return view.viewport().mapToGlobal(view.mapFromScene(scene_point))
-
-    def dock_rect(self, side=None):
-        margins = self.editor.layout().contentsMargins()
-        edge = self.editor.width() - margins.right()
-        if (side or self.dock_side) == "bottom":
-            height = self.docked_height()
-            return core.QRect(margins.left(), self.editor.height() - margins.bottom() - height,
-                              edge - margins.left(), height)
-        top = self.body.geometry().top()
-        left = edge - self.docked_width()
-        return core.QRect(left, top, self.docked_width(), self.body.geometry().height())
-
-    def dock_area(self, side=None):
-        rect = self.dock_rect(side)
-        area = core.QRect(self.screen_point(self.editor, rect.topLeft()),
-                          self.screen_point(self.editor, rect.bottomRight()))
-        proxy = self.graphicsProxyWidget()
-        if proxy:
-            viewport = proxy.scene().views()[0].viewport()
-            visible = core.QRect(viewport.mapToGlobal(core.QPoint()), viewport.size())
-            area = area.intersected(visible)
-        return area
-
-    def show_target(self, strength, side=None):
-        if not strength:
-            self.target.hide()
-            return
-        self.target.setGeometry(self.dock_rect(side))
-        self.target_opacity.setOpacity(strength)
-        self.target.show()
-        self.target.raise_()
-
-    def return_panel(self):
-        if self.returning:
-            return
-        self.returning = True
-        self.show_target(1)
-        area = self.dock_area()
-        self.dock_move.setStartValue(self.toolbox.pos())
-        # 宽面板先贴近停靠边，再淡出，避免横跨画布。
-        edge = area.right() + 1 - self.toolbox.frameGeometry().width()
-        delta = max(-80, min(80, edge - self.toolbox.x()))
-        lift = max(-100, min(100, area.y() - self.toolbox.y()))
-        if self.dock_side == "bottom":
-            delta = 0
-        self.dock_move.setEndValue(self.toolbox.pos() + core.QPoint(delta, lift))
-        self.dock_fade.setStartValue(1.0)
-        self.dock_fade.setEndValue(0.0)
-        self.dock_animation.start()
-
-    def ensure_toolbox_visible(self):
-        if self.toolbox.isVisible() and not any(
-                screen.availableGeometry().contains(self.toolbox.frameGeometry().center())
-                for screen in qt.QApplication.screens()):
-            area = qt.QApplication.primaryScreen().availableGeometry()
-            self.toolbox.move(area.center() - self.toolbox.rect().center())
-
-    def detach_panel(self):
-        self.dock_handle.hide()
-        self.body.removeWidget(self.panel)
-        self.editor.layout().removeWidget(self.panel)
-        self.panel.setMinimumSize(0, 0)
-        self.panel.setMaximumHeight(qt.QWIDGETSIZE_MAX)
-        self.position_button.hide()
-        self.panel.setMaximumWidth(qt.QWIDGETSIZE_MAX)
-        self.toolbox.layout().addWidget(self.panel)
-        self.panel.setStyleSheet("""
-            QFrame#card {background:#f6f7f9;border:1px solid #dce0e6;border-radius:16px;}
-            QFrame#adjustmentGroup, QFrame#channelGroup {
-                background:white;border:1px solid #e6e8ed;border-radius:12px;
-            }
-            QFrame#card QLabel, QFrame#card QCheckBox, QFrame#card QSlider,
-            QFrame#card QWidget#page, QFrame#card QWidget#channels {background:transparent;}
-            QScrollArea, QScrollArea > QWidget > QWidget {background:transparent;}
-        """)
-        self.update_headers()
-        self.attach_button.show()
-        self.layout_button.show()
-        for button in self.window_buttons:
-            button.show()
-        self.panel.show()
-        self.size_toolbox()
-        self.toolbox.showNormal()
-
-    def attach_panel(self):
-        self.dock_animation.stop()
-        self.returning = False
-        self.toolbox.setWindowOpacity(1.0)
-        self.grip.start = None
-        self.grip.setCursor(Qt.OpenHandCursor)
-        self.grip.setText("⠿   操作面板")
-        self.toolbox.layout().removeWidget(self.panel)
-        self.attach_button.hide()
-        self.layout_button.hide()
-        for button in self.window_buttons:
-            button.hide()
-        self.position_button.show()
-        self.place_panel()
-        self.target.hide()
-
     def schedule(self):
-        if self.original is not None:
+        if self.original is None:
+            return
+        # 连续拖动时，允许正在计算的小图完成，新的参数只保留最后一次。
+        if not self.preview_queue.is_quick(self.quick_thumbnail):
+            self.preview_queue.cancel()
+        if not self.timer.isActive():
             self.timer.start()
-            if not any(slider.isSliderDown() for slider in self.sliders):
-                self.record_edit()
+        self.settle_timer.start()
+        if not any(slider.isSliderDown() for slider in self.sliders):
+            self.record_edit()
+        self.update_save_status()
+
+    def needs_quick_preview(self):
+        return self.pixel_center is None and self.frame.shape[0] * self.frame.shape[1] > 180_000
+
+    def finish_adjustment(self):
+        self.record_edit()
+        if self.timer.isActive() and self.original is not None and self.needs_quick_preview():
+            self.timer.stop()
+            self.quick_preview()
+        self.refresh()
+
+    def quick_preview(self):
+        if self.original is None:
+            return
+        if not self.needs_quick_preview():
+            self.refresh()
+            return
+        if self.quick_thumbnail is None:
+            self.quick_thumbnail = thumbnail(Image.fromarray(self.thumbnail), (360, 360))
+        self.request_preview(self.quick_thumbnail, None, None)
 
     def record_edit(self):
         if not self.recording or self.original is None:
@@ -1886,7 +821,7 @@ class Studio(qt.QWidget):
             self.channel.button(index).setVisible(index < count)
         self.schedule()
 
-    def update_output_labels(self, clipped=0):
+    def update_output_labels(self, clipped=(0, 0)):
         mode = self.mode.checkedId()
         space = self.space.checkedButton().text()
         off = [name for name, button in zip(SPACES[space], self.checks) if not button.isChecked()]
@@ -1906,8 +841,9 @@ class Studio(qt.QWidget):
             hint = f"合并后导出。关闭：{disabled}"
         self.save_button.setText(title)
         self.save_button.setToolTip(title + (" · 画幅 " + self.ratio if self.ratio else " · 原尺寸"))
-        if clipped:
-            hint += f"\n本次 HSI 调整裁剪 {clipped:,} 个像素"
+        for stage, count in zip(("HSI 调色", "通道合并"), clipped):
+            if count:
+                hint += f"\n{stage}裁剪 {count:,} 个像素"
         self.hint.setText(hint)
 
     def clear_colors(self):
@@ -1934,49 +870,66 @@ class Studio(qt.QWidget):
         self.record_edit()
 
     def process(self, data):
-        return process_rgb(data, self.settings())
+        return process_rgb(data[..., :3], self.settings())
 
-    def refresh(self):
+    def update_save_status(self):
         if self.original is None:
             return
         dirty = self.settings() != self.saved_settings
-        self.project_button.setText("保存到文件夹" if self.page.folder else "保存项目")
-        if dirty:
-            self.project_button.setText(self.project_button.text() + " *")
-        self.project_button.setToolTip("有未保存修改" if dirty else "项目已保存" if self.project else "保存项目")
-        self.caption.setToolTip("")
-        if self.histogram.isVisible():
-            self.update_histogram()
+        text = "保存到文件夹" if self.page.folder and not self.project else "保存项目"
+        self.project_button.setText(text + (" *" if dirty else ""))
+        status = "有未保存修改" if dirty else "项目已保存" if self.project else "保存项目"
+        if self.page.folder and self.autosave.isChecked():
+            status += " · 返回项目库、切图或关闭时自动保存"
+        self.project_button.setToolTip(status)
+
+    def refresh(self):
+        self.timer.stop()
+        self.settle_timer.stop()
+        if self.original is None:
+            return
+        self.update_save_status()
+        if self.pixel_center is not None:
+            self.request_preview(self.pixel_region(), None, None)
+        else:
+            mask = crop_frame(self.alpha, self.ratio) if self.alpha is not None else None
+            frame = self.frame if self.frame.shape[:2] != self.thumbnail.shape[:2] else None
+            self.request_preview(self.thumbnail, frame, mask)
+
+    def request_preview(self, source, frame, mask):
         if self.results.currentIndex() == 2:
             return
-        data = self.pixel_region() if self.pixel_center is not None else self.thumbnail
-        clipping = []
-        result = process_rgb(data, self.settings(), clipping=clipping)
-        self.update_output_labels(clipping[0] if clipping else 0)
+        scale = self.pixel_scale() if self.pixel_center is not None else None
         for preview in self.previews:
-            preview.pixel_scale = self.page_zoom.slider.value() / 100 if self.pixel_center is not None else None
-        self.before.show_array(data)
+            preview.pixel_scale = scale
+        original = source if self.pixel_center is not None else self.thumbnail
+        if self.displayed_source is not original:
+            self.before.show_array(original)
+            self.displayed_source = original
+        histogram = self.histogram.source.checkedId() if self.histogram.isVisible() else None
+        self.preview_queue.submit(source, frame, mask, self.settings(), histogram)
+
+    def show_preview(self, result, channels, names, series, clipped):
+        if self.original is None or self.results.currentIndex() == 2:
+            return
+        self.update_output_labels(clipped)
+        space = self.space.checkedButton().text()
+        if series and self.histogram.isVisible():
+            source = "1:1 局部" if self.pixel_center is not None else "预览"
+            self.histogram.plot(space, series, source)
         if self.split_button.isChecked():
             self.after.original = self.before.source
-        if self.mode.checkedId() == 2:
-            self.preview_channels(result)
-            return
-        self.after.show_array(result)
-        name = self.channel.checkedButton().text() if self.mode.checkedId() else "合并"
-        self.caption.setText(self.space.checkedButton().text()+" · "+name)
-
-    def preview_channels(self, rgb):
-        space = self.space.checkedButton().text()
-        images = [np.repeat(pixels(part)[:, :, None], 3, axis=2)
-                  for part in split(rgb, space)]
-        names = SPACES[space].copy()
-        if len(images) == 3:
-            images.append(rgb)
-            names.append("合并结果" if self.grid_output.isChecked() else "调色结果")
-        for (title, preview), name, image in zip(self.tiles, names, images):
-            title.setText(name)
-            preview.show_array(image)
-        self.caption.setText(space + (" · 合并结果分量" if self.grid_output.isChecked() else " · 调色后全部通道"))
+        if channels:
+            for (title, preview), name, image in zip(self.tiles, names, channels):
+                title.setText(name)
+                preview.show_array(image)
+            self.caption.setText(space + (" · 合并结果分量" if self.grid_output.isChecked() else " · 调色后全部通道"))
+        else:
+            self.after.show_array(result)
+            name = self.channel.checkedButton().text() if self.mode.checkedId() else "合并"
+            self.caption.setText(space + " · " + name)
+        if self.preview_queue.cache.source is self.quick_thumbnail:
+            self.caption.setText(self.caption.text() + " · 快速预览")
 
     def create_folder(self):
         self.folder_menu.close_labels()
@@ -2003,7 +956,7 @@ class Studio(qt.QWidget):
     def browse(self, folder=None, *, page=None, history=None):
         self.folder_menu.close_labels()
         browser = self.browser
-        if self.pages.currentWidget() is self.editor and self.page.folder:
+        if self.pages.currentWidget() is self.editor and (self.page.folder or self.project):
             if not self.confirm_switch():
                 self.editor_button.setChecked(True)
                 return
@@ -2056,7 +1009,7 @@ class Studio(qt.QWidget):
 
     def restore_image(self, page, history):
         if page is not self.page:
-            if not self.confirm_switch():
+            if not self.confirm_switch(replacing=True):
                 return False
             if page.project:
                 if not self.open_project(page.path, record=False):
@@ -2073,10 +1026,17 @@ class Studio(qt.QWidget):
 
     def clear_image(self):
         self.timer.stop()
+        self.settle_timer.stop()
+        self.preview_queue.clear()
+        self.displayed_source = self.quick_thumbnail = None
         self.hist_button.setChecked(False)
         self.split_button.setChecked(False)
         self.recording = False
         self.pixel_center = None
+        self.pixel_button.blockSignals(True)
+        self.pixel_button.setChecked(False)
+        self.pixel_button.blockSignals(False)
+        self.pixel_button.setText("1:1")
         self.pixel_button.setEnabled(False)
         self.undo_steps.clear()
         self.redo_steps.clear()
@@ -2096,7 +1056,7 @@ class Studio(qt.QWidget):
         for preview in self.previews:
             preview.source = None
             preview.clear()
-        self.before.setText("点击右上角 + 打开图片，或按 Ctrl+V 粘贴")
+        self.before.setText("打开图片  ·  Ctrl+O\n也可拖入图片或按 Ctrl+V 粘贴")
         self.reset()
         self.caption.setText("处理结果")
         for button in (self.hist_button, self.lens_button, self.project_button, self.save_button, self.compare_button):
@@ -2148,6 +1108,7 @@ class Studio(qt.QWidget):
                 page.folder = None
         if self.project:
             self.project = self.page.path
+            self.page.folder = self.project_folder(self.project)
         if self.original is not None:
             self.update_info()
         if self.browser.folder and self.browser.folder.is_relative_to(source):
@@ -2164,7 +1125,7 @@ class Studio(qt.QWidget):
                 "checks": [b.isChecked() for b in self.checks[:len(SPACES[space])]],
                 "channel": self.channel.checkedId()}
 
-    def apply_settings(self, settings):
+    def apply_settings(self, settings, *, refresh=True):
         was_recording = self.recording
         self.recording = False
         self.set_ratio(settings.get("ratio"))
@@ -2179,8 +1140,8 @@ class Studio(qt.QWidget):
             slider.setValue(value)
         self.recording = was_recording
         self.record_edit()
-        self.timer.stop()
-        self.refresh()
+        if refresh:
+            self.refresh()
 
     def reuse_settings(self, path):
         if self.original is None:
@@ -2237,7 +1198,7 @@ class Studio(qt.QWidget):
             except (OSError, ValueError) as error:
                 notice(self, "保存项目失败", str(error))
                 return False
-        if self.project is None or self.project.is_relative_to(self.store.archive):
+        if self.project is None or self.project_folder(self.project) is None:
             return self.save_as()
         if self.store.revision(self.project) != self.project_revision:
             if not ask(self, "项目已变化", "磁盘上的项目已修改或移走，另存为新版本？"):
@@ -2248,11 +1209,13 @@ class Studio(qt.QWidget):
     def write_project(self, path, replace):
         settings = self.settings()
         try:
-            original, alpha, thumbnail = self.original, self.alpha, self.thumbnail
+            original, alpha = self.original, self.alpha
             revision = self.project_revision if replace else None
+            result = self.preview_queue.saved_preview(self.thumbnail, settings)
+            reuse_original = replace and path == self.project
             if not run_task(self, "正在保存项目", lambda task: self.store.save(
-                    path, original, process_rgb(thumbnail, settings), settings, replace=replace,
-                    alpha=alpha, task=task, revision=revision)):
+                    path, original, result, settings, replace=replace, alpha=alpha,
+                    task=task, revision=revision, reuse_original=reuse_original)):
                 return False
         except FileExistsError as error:
             raise ValueError("此文件夹中已有同名项目，请换一个名称。") from error
@@ -2263,24 +1226,23 @@ class Studio(qt.QWidget):
         self.project_revision = self.store.revision(path)
         self.page.path = path
         self.page.project = True
-        if self.page.folder:
-            self.page.folder = path.parent
+        self.page.folder = self.project_folder(path)
         self.page.name = path.stem
         self.page.clipboard = None
         self.saved_settings = settings
         self.image_name = path.stem
         self.update_info()
-        self.timer.stop()
-        self.refresh()
         self.caption.setText("项目已保存")
         self.caption.setToolTip(str(path))
         return True
 
-    def confirm_switch(self):
+    def confirm_switch(self, *, replacing=False, check_format=None):
+        if getattr(qt.QApplication.instance(), "file_task", None):
+            return False
         if self.original is None or self.settings() == self.saved_settings:
-            return True
+            return check_format is None or check_format()
         if self.page.folder and self.autosave.isChecked():
-            return self.save_project()
+            return (check_format is None or check_format()) and self.save_project()
         box = Sheet(self, "保存项目")
         box.message("当前编辑尚未保存，是否保存项目？")
         row = box.buttons("保存项目", default=True)
@@ -2290,7 +1252,19 @@ class Studio(qt.QWidget):
         row.insertWidget(2, discard)
         choice = box.exec_()
         box.deleteLater()
-        return choice == 2 or (choice == qt.QDialog.Accepted and self.save_project())
+        if choice not in (2, qt.QDialog.Accepted) or (check_format is not None and not check_format()):
+            return False
+        if choice == 2:
+            # 替换图片只在读取成功后由 install_image 清空编辑与历史。
+            if replacing:
+                return True
+            self.apply_settings(self.saved_settings)
+            self.undo_steps.clear()
+            self.redo_steps.clear()
+            self.last_edit = self.saved_settings
+            self.sync_history()
+            return True
+        return self.save_project()
 
     def closeEvent(self, event):
         if not self.confirm_switch():
@@ -2298,21 +1272,31 @@ class Studio(qt.QWidget):
             return
         super().closeEvent(event)
 
+    def project_folder(self, path):
+        if path.is_relative_to(self.store.archive) or path.is_relative_to(self.store.trash):
+            return None
+        return path.parent
+
     def open_project(self, path, *, record=True):
-        if record and not self.confirm_switch():
+        if record and not self.confirm_switch(replacing=True):
             return False
         try:
             result = []
             revision = self.store.revision(path)
-            if not run_task(self, "正在打开项目", lambda task: result.append(self.store.load(path))):
+            def load(task):
+                image, settings = self.store.load(path)
+                if not task.isInterruptionRequested():
+                    result.append((prepare_image(image), settings))
+
+            if not run_task(self, "正在打开项目", load):
                 return False
             if revision != self.store.revision(path):
                 raise ValueError("项目在读取期间发生变化，请重新打开。")
-            rgb, settings = result[0]
+            prepared, settings = result[0]
         except (OSError, ValueError, MemoryError) as error:
             notice(self, "打开项目失败", str(error))
             return False
-        self.set_image(rgb, path.stem, path, settings, record=record)
+        self.install_image(prepared, path.stem, path, settings, record=record, revision=revision)
         return True
 
     def open_image(self, *, folder=None):
@@ -2351,47 +1335,38 @@ class Studio(qt.QWidget):
                     return
         notice(self, "粘贴图片", "请先复制图片、截图或本地图片文件。")
 
+    def confirm_format(self, image):
+        if (getattr(image, "n_frames", 1) > 1 or image.mode in ("I", "F")
+                or image.mode.startswith("I;16")):
+            return ask(self, "导入图片", "仅处理首帧，按 8 位通道转换。继续？")
+        return True
+
     def load_file(self, path, *, record=True, folder=None):
         path = Path(path)
         result = []
         try:
             with Image.open(path) as image:
-                if getattr(image, "n_frames", 1) > 1 or image.mode in ("I", "F", "I;16", "I;16B", "I;16L"):
-                    if not ask(self, "导入图片", "仅处理首帧，按 8 位通道转换。继续？"):
+                if record:
+                    if not self.confirm_switch(replacing=True, check_format=lambda: self.confirm_format(image)):
                         return False
-                if not run_task(self, "正在读取图片", lambda task: result.append(self.decode_image(image))):
+                elif not self.confirm_format(image):
                     return False
-                rgb = result[0]
-        except (OSError, ValueError, Image.DecompressionBombError, ImageCms.PyCMSError) as error:
+                if not run_task(self, "正在读取图片",
+                                lambda task: result.append(prepare_image(self.decode_image(image)))):
+                    return False
+                prepared = result[0]
+        except (OSError, ValueError, MemoryError, Image.DecompressionBombError, ImageCms.PyCMSError) as error:
             notice(self, "读取失败", str(error))
             return False
-        if record and not self.confirm_switch():
-            return False
-        self.set_image(rgb, path.stem, source=path, record=record, folder=folder)
+        self.install_image(prepared, path.stem, source=path, record=record, folder=folder)
         return True
 
-    @staticmethod
-    def decode_image(image):
-        image = ImageOps.exif_transpose(image)
-        if image.mode.startswith("I;16"):
-            image = Image.fromarray((np.asarray(image, dtype=np.uint16) >> 8).astype(np.uint8))
-        alpha = image.convert("RGBA").getchannel("A") if "A" in image.getbands() or "transparency" in image.info else None
-        if image.info.get("icc_profile"):
-            profile = ImageCms.ImageCmsProfile(BytesIO(image.info["icc_profile"]))
-            base = image if image.mode in ("CMYK", "L") else image.convert("RGB")
-            rgb = ImageCms.profileToProfile(base, profile, ImageCms.createProfile("sRGB"), outputMode="RGB")
-        else:
-            rgb = image.convert("RGB")
-        if alpha is not None:
-            rgb.putalpha(alpha)
-        return rgb
+    decode_image = staticmethod(decode_image)
 
     def update_info(self):
         self.version_button.setVisible(self.project is not None)
         self.autosave.setVisible(bool(self.page.folder))
-        self.project_button.setText("保存到文件夹" if self.page.folder else "保存项目")
-        self.project_button.setToolTip("保存到当前文件夹，返回时自动保存修改 (Ctrl+S)" if self.page.folder else
-                                       "保存当前项目，已有项目会更新 (Ctrl+S)")
+        self.update_save_status()
         height, width = self.original.shape[:2]
         name = self.image_name
         if self.project or self.page.folder:
@@ -2415,19 +1390,26 @@ class Studio(qt.QWidget):
         self.info_button.show()
 
     def load_rgb(self, rgb, name):
-        if not self.confirm_switch():
+        if not self.confirm_switch(replacing=True):
             return False
         self.set_image(rgb, Path(name).stem, folder=self.page.folder)
         return True
 
     def set_image(self, rgb, name, project=None, settings=None, *, source=None, record=True, folder=None):
+        self.install_image(prepare_image(rgb), name, project, settings,
+                           source=source, record=record, folder=folder)
+
+    def install_image(self, prepared, name, project=None, settings=None, *, source=None,
+                      record=True, folder=None, revision=None):
         if record:
             self.set_history([*self.history, self.page])
-        self.alpha = np.asarray(rgb.getchannel("A")) if "A" in rgb.getbands() else None
-        rgb = rgb.convert("RGB")
-        original = np.asarray(rgb)
-        rgb.thumbnail((1200, 1200))
-        thumbnail = np.asarray(rgb)
+        original, alpha, thumbnail = prepared
+        self.preview_queue.clear()
+        self.settle_timer.stop()
+        self.alpha = alpha
+        for preview in self.previews:
+            preview.source = None
+            preview.original = None
         self.recording = False
         self.undo_steps.clear()
         self.redo_steps.clear()
@@ -2442,11 +1424,15 @@ class Studio(qt.QWidget):
         self.full_thumbnail = thumbnail
         self.ratio_button.setEnabled(True)
         self.project = project
-        self.project_revision = self.store.revision(project) if project else None
+        self.project_revision = revision
+        if project and revision is None:
+            self.project_revision = self.store.revision(project)
         self.source_path = source
+        if project is not None:
+            folder = self.project_folder(project)
         self.page = ImagePage(name, project or source, project is not None, folder=folder)
         if self.page.path is None:
-            self.page.clipboard = np.dstack((original, self.alpha)) if self.alpha is not None else original
+            self.page.clipboard = with_alpha(original, self.alpha)
         self.image_name = name
         self.hist_button.setEnabled(True)
         self.lens_button.setEnabled(True)
@@ -2454,10 +1440,7 @@ class Studio(qt.QWidget):
         self.after.divider = 0.5
         self.reset()
         if settings:
-            self.apply_settings(settings)
-        else:
-            self.timer.stop()
-            self.refresh()
+            self.apply_settings(settings, refresh=False)
         self.saved_settings = self.settings()
         self.last_edit = self.saved_settings
         self.recording = True
@@ -2511,8 +1494,7 @@ class Studio(qt.QWidget):
 
 
 def window_icon(name):
-    image = gui.QPixmap(20, 20)
-    image.fill(Qt.transparent)
+    image = icon_canvas(20)
     painter = gui.QPainter(image)
     painter.setRenderHint(gui.QPainter.Antialiasing)
     painter.setPen(gui.QPen(gui.QColor("#292b33"), 1.5, Qt.SolidLine, Qt.RoundCap))
@@ -2541,17 +1523,11 @@ def window_icon(name):
 
 
 class TitleBar(qt.QWidget):
-    """窗口控件位于视口外，页面缩放和滚动时始终可用。"""
+    """标题栏随编辑器和项目库切换导航及缩放控件。"""
     def __init__(self, window):
         super().__init__(window)
         self.setFixedHeight(46)
-        self.setStyleSheet(STYLE + """
-            QToolButton {background:transparent;border:none;border-radius:8px;}
-            QToolButton:hover {background:#edeff2;}
-            QToolButton:pressed {background:#e2e4e8;}
-            QToolButton#close:hover {background:#ffdfd8;}
-            QToolButton::menu-indicator {image:none;}
-        """)
+        self.setStyleSheet(STYLE + TITLE_STYLE)
         row = qt.QHBoxLayout(self)
         row.setContentsMargins(12, 0, 6, 1)
         row.setSpacing(6)
@@ -2639,28 +1615,34 @@ class TitleBar(qt.QWidget):
             self.toggle_maximize()
 
 
-class StudioWindow(qt.QGraphicsView):
+class StudioWindow(qt.QWidget):
     """缩放整个工作区，并按可用的逻辑尺寸重新排版。"""
     def __init__(self, project_root=None):
         super().__init__()
         self.setWindowFlag(Qt.FramelessWindowHint)
-        self.setFrameShape(qt.QFrame.NoFrame)
-        self.viewport().setMouseTracking(True)
-        self.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.setAcceptDrops(True)
-        self.viewport().setAcceptDrops(True)
-        self.setBackgroundBrush(gui.QColor("#fafafa"))
-        self.setRenderHint(gui.QPainter.SmoothPixmapTransform)
-        self.setScene(qt.QGraphicsScene(self))
+        self.scroll = qt.QScrollArea()
+        self.scroll.setFrameShape(qt.QFrame.NoFrame)
+        self.scroll.setWidgetResizable(False)
+        self.scroll.viewport().setMouseTracking(True)
         self.studio = Studio(project_root)
+        self.studio.page_view = self
         self.setWindowTitle(self.studio.windowTitle())
         self.setWindowIcon(window_icon("app"))
         self.title_bar = TitleBar(self)
-        self.setViewportMargins(0, self.title_bar.height(), 0, 0)
-        self.proxy = self.scene().addWidget(self.studio)
+        layout = qt.QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.title_bar)
+        layout.addWidget(self.scroll, 1)
+        self.scroll.setWidget(self.studio)
+        # 标题栏已接管导航和缩放按钮，工作区与面板内容分别记录原始尺寸。
+        self.studio.metrics = LayoutMetrics(self.studio)
+        self.studio.panel_metrics = LayoutMetrics(self.studio.panel_scroll.widget())
+        qt.QApplication.instance().installEventFilter(self)
         self.studio.page_zoom.changed.connect(self.layout_page)
-        self.horizontalScrollBar().valueChanged.connect(self.studio.reposition_reset_menu)
-        self.verticalScrollBar().valueChanged.connect(self.studio.reposition_reset_menu)
+        self.scroll.horizontalScrollBar().valueChanged.connect(self.studio.reposition_reset_menu)
+        self.scroll.verticalScrollBar().valueChanged.connect(self.studio.reposition_reset_menu)
         self.offsets = {}
         self.current_page = self.studio.editor
         self.studio.pages.currentChanged.connect(self.restore_scroll)
@@ -2669,13 +1651,15 @@ class StudioWindow(qt.QGraphicsView):
         for key, change in [("Ctrl+-", -10), ("Ctrl+=", 10), ("Ctrl++", 10), ("Ctrl+0", 0)]:
             shortcut = qt.QShortcut(gui.QKeySequence(key), self)
             shortcut.activated.connect(lambda step=change: self.studio.page_zoom.step(step))
-        self.setMinimumSize(980, 640)
-        self.resize(1270, 760)
+        self.setMinimumSize(640, 380)
+        self.resize(core.QSize(1270, 760).boundedTo(self.screen().availableGeometry().size()))
+        self.layout().activate()
         self.layout_page()
+        self.fit_window()
 
     def changeEvent(self, event):
         super().changeEvent(event)
-        if event.type() == core.QEvent.WindowStateChange and hasattr(self, "proxy"):
+        if event.type() == core.QEvent.WindowStateChange and hasattr(self, "title_bar"):
             self.title_bar.sync_state()
             self.layout_page()
         if event.type() == core.QEvent.ActivationChange and not self.isActiveWindow() and hasattr(self, "studio"):
@@ -2733,18 +1717,21 @@ class StudioWindow(qt.QGraphicsView):
             if browser.isVisible():
                 folder = browser.folder if not browser.archived else None
             if self.studio.load_file(event.mimeData().urls()[0].toLocalFile(), folder=folder):
+                if browser.isVisible():
+                    self.studio.set_history([*browser.history, browser.current_page()])
                 self.studio.show_editor()
                 event.acceptProposedAction()
 
     def fit_window(self):
-        size = self.maximumViewportSize()
-        scale = min(size.width() / 840, size.height() / 470, 1.0)
+        size = self.scroll.maximumViewportSize()
+        base = self.studio.BASE_SIZE
+        scale = min(size.width() / base.width(), size.height() / base.height(), 1.0)
         self.studio.page_zoom.slider.setValue(int(scale * 100))
-        self.horizontalScrollBar().setValue(0)
-        self.verticalScrollBar().setValue(0)
+        self.scroll.horizontalScrollBar().setValue(0)
+        self.scroll.verticalScrollBar().setValue(0)
 
     def restore_scroll(self):
-        horizontal, vertical = self.horizontalScrollBar(), self.verticalScrollBar()
+        horizontal, vertical = self.scroll.horizontalScrollBar(), self.scroll.verticalScrollBar()
         self.offsets[self.current_page] = (horizontal.value(), vertical.value())
         self.current_page = self.studio.pages.currentWidget()
         x, y = self.offsets.get(self.current_page, (0, 0))
@@ -2752,64 +1739,80 @@ class StudioWindow(qt.QGraphicsView):
         vertical.setValue(y)
 
     def layout_page(self):
-        menu = self.studio.folder_menu
-        menu.close_labels()
-        menu.set_docked(self.isMaximized() or self.isFullScreen())
-        scale = self.studio.page_zoom.slider.value() / 100
-        self.setTransform(gui.QTransform.fromScale(scale, scale))
-        size = self.viewport().size()
-        logical = core.QSize(int(size.width() / scale), int(size.height() / scale))
-        self.studio.resize(logical.expandedTo(self.studio.minimumSize()))
+        if not hasattr(self, "title_bar") or self.scroll.widget() is None:
+            return
+        studio = self.studio
+        scale = studio.page_zoom.slider.value() / 100
+        changed = studio.scale != scale
+        studio.set_page_scale(scale)
+        size = self.scroll.maximumViewportSize()
+        menu = studio.folder_menu
+        docked = (self.isMaximized() or self.isFullScreen()) and size.width() >= studio.px(1060)
+        menu.set_docked(docked)
+        minimum = studio.minimumSize()
+        bar = self.style().pixelMetric(qt.QStyle.PM_ScrollBarExtent)
+        if minimum.width() > size.width():
+            size.setHeight(size.height() - bar)
+        if minimum.height() > size.height():
+            size.setWidth(size.width() - bar)
+        studio.resize(size.expandedTo(minimum))
+        studio.layout().activate()
+        if studio.panel.parentWidget() is studio.editor:
+            studio.resize_dock()
+        else:
+            studio.update_headers()
         menu.update_size()
-        self.setSceneRect(self.proxy.sceneBoundingRect())
-        self.studio.reposition_reset_menu()
-        if self.studio.pixel_center is not None:
-            self.studio.schedule()
+        studio.reposition_reset_menu()
+        if changed and studio.pixel_center is not None:
+            studio.schedule()
 
     def moveEvent(self, event):
         super().moveEvent(event)
         if hasattr(self, "studio"):
             self.studio.reposition_reset_menu()
 
-    def mouseMoveEvent(self, event):
-        super().mouseMoveEvent(event)
-        if not event.buttons():
-            point = self.proxy.mapFromScene(self.mapToScene(event.pos())).toPoint()
-            self.studio.folder_menu.track_pointer(point)
-
-    def mouseReleaseEvent(self, event):
-        point = self.proxy.mapFromScene(self.mapToScene(event.pos())).toPoint()
-        self.studio.folder_menu.clicked_at(point)
-        super().mouseReleaseEvent(event)
-
-    def leaveEvent(self, event):
-        menu = self.studio.folder_menu
-        menu.blocked = None
-        if menu.rename_edit is None and not menu.menu_open and not qt.QApplication.activePopupWidget():
-            menu.close_labels()
-        super().leaveEvent(event)
-
-    def wheelEvent(self, event):
-        if event.modifiers() & Qt.ControlModifier and event.angleDelta().y():
-            anchor = self.mapToScene(event.pos())
+    def eventFilter(self, obj, event):
+        # 进度框延时出现前，主窗口和独立面板也要阻止重复输入。
+        if event.type() == core.QEvent.Shortcut and getattr(qt.QApplication.instance(), "file_task", None):
+            if isinstance(obj, qt.QShortcut) and isinstance(obj.parent(), qt.QWidget):
+                if obj.parent().window() in (self, self.studio.toolbox):
+                    return True
+        if (event.type() in (core.QEvent.ShortcutOverride, core.QEvent.KeyPress, core.QEvent.KeyRelease,
+                             core.QEvent.MouseButtonPress, core.QEvent.MouseButtonRelease,
+                             core.QEvent.MouseButtonDblClick, core.QEvent.Wheel, core.QEvent.Drop,
+                             core.QEvent.ContextMenu, core.QEvent.Close)
+                and getattr(qt.QApplication.instance(), "file_task", None) and isinstance(obj, qt.QWidget)
+                and obj.window() in (self, self.studio.toolbox, self.studio.histogram)):
+            event.ignore()
+            return True
+        # 在滑杆、内层滚动区和放大镜处理滚轮之前识别整页缩放。
+        if (event.type() == core.QEvent.Wheel and event.modifiers() & Qt.ControlModifier
+                and event.angleDelta().y() and isinstance(obj, qt.QWidget) and obj.window() is self):
+            point = self.scroll.viewport().mapFromGlobal(event.globalPos())
+            old_scale = self.studio.scale
+            horizontal, vertical = self.scroll.horizontalScrollBar(), self.scroll.verticalScrollBar()
+            anchor = point + core.QPoint(horizontal.value(), vertical.value())
             self.studio.page_zoom.step(10 if event.angleDelta().y() > 0 else -10)
-            offset = self.mapFromScene(anchor) - event.pos()
-            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() + offset.x())
-            self.verticalScrollBar().setValue(self.verticalScrollBar().value() + offset.y())
+            offset = anchor * (self.studio.scale / old_scale) - point
+            horizontal.setValue(offset.x())
+            vertical.setValue(offset.y())
             event.accept()
-            return
-        super().wheelEvent(event)
+            return True
+        return super().eventFilter(obj, event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if hasattr(self, "proxy"):
-            self.title_bar.setFixedWidth(self.width())
+        if hasattr(self, "title_bar"):
+            self.layout().activate()
             self.layout_page()
 
     def closeEvent(self, event):
         if not self.studio.confirm_switch():
             event.ignore()
             return
+        self.studio.timer.stop()
+        self.studio.settle_timer.stop()
+        self.studio.preview_queue.clear()
         self.studio.toolbox.hide()
         self.studio.histogram.hide()
         super().closeEvent(event)
@@ -2817,7 +1820,10 @@ class StudioWindow(qt.QGraphicsView):
 
 if __name__ == "__main__":
     qt.QApplication.setAttribute(Qt.AA_EnableHighDpiScaling)
+    qt.QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps)
     app = qt.QApplication(sys.argv)
     window = StudioWindow()
     window.show()
-    sys.exit(app.exec_())
+    exit_code = app.exec_()
+    core.QThreadPool.globalInstance().waitForDone()
+    sys.exit(exit_code)

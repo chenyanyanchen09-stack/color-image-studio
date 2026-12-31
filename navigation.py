@@ -9,10 +9,10 @@ HISTORY_LIMIT = 30
 
 
 class PopupMenu(qt.QMenu):
-    """在屏幕坐标中显示菜单，避免代理控件的缩放和系统方形阴影。"""
+    """独立绘制圆角菜单和边框。"""
     def __init__(self, parent):
         super().__init__()
-        flags = Qt.Popup | Qt.FramelessWindowHint | Qt.BypassGraphicsProxyWidget | Qt.NoDropShadowWindowHint
+        flags = Qt.Popup | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint
         self.setParent(parent, flags)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setStyleSheet("""
@@ -74,11 +74,18 @@ def recent_pages(pages):
     return retained[::-1]
 
 
+def icon_canvas(size):
+    # 留出高分屏所需像素，绘制和控件布局仍使用逻辑尺寸。
+    canvas = gui.QPixmap(size * 2, size * 2)
+    canvas.setDevicePixelRatio(2)
+    canvas.fill(Qt.transparent)
+    return canvas
+
+
 def navigation_icon(back):
     icon = gui.QIcon()
     for mode, color in [(gui.QIcon.Normal, "#292b33"), (gui.QIcon.Disabled, "#b3b6bf")]:
-        image = gui.QPixmap(20, 20)
-        image.fill(Qt.transparent)
+        image = icon_canvas(20)
         painter = gui.QPainter(image)
         painter.setRenderHint(gui.QPainter.Antialiasing)
         painter.setPen(gui.QPen(gui.QColor(color), 1.45, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
@@ -108,8 +115,7 @@ class PageZoom(qt.QToolButton):
             QToolButton:hover, QToolButton:pressed {background:#eaeaf0;}
             QToolButton::menu-indicator {image:none;}
         """)
-        icon = gui.QPixmap(20, 20)
-        icon.fill(Qt.transparent)
+        icon = icon_canvas(20)
         painter = gui.QPainter(icon)
         painter.setRenderHint(gui.QPainter.Antialiasing)
         painter.setPen(gui.QPen(gui.QColor("#191b20"), 1.35, Qt.SolidLine, Qt.RoundCap))
@@ -118,7 +124,7 @@ class PageZoom(qt.QToolButton):
         painter.drawLine(14, 14, 19, 19)
         painter.end()
         self.setIcon(gui.QIcon(icon))
-        self.setIconSize(icon.size())
+        self.setIconSize(core.QSize(20, 20))
         popup = PopupMenu(self)
         content = qt.QWidget()
         content.setStyleSheet("""

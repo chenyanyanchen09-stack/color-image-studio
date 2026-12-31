@@ -1,11 +1,14 @@
 """文件夹浏览和项目保存对话框。"""
 from datetime import datetime
+from weakref import ref
+from PyQt5 import sip
 from zipfile import BadZipFile
 from pathlib import Path
 
 from PyQt5 import QtCore as core, QtGui as gui, QtWidgets as qt
 
 from colors import SPACES
+from styles import scaled_style
 from navigation import FolderPage, Navigation, PageZoom, PopupMenu, recent_pages
 from project_store import available_name, valid_name
 
@@ -48,7 +51,7 @@ class SheetCombo(qt.QComboBox):
 
 class Sheet(qt.QDialog):
     def __init__(self, parent, title, width=440):
-        super().__init__(parent, Qt.Dialog | Qt.FramelessWindowHint | Qt.BypassGraphicsProxyWidget)
+        super().__init__(parent, Qt.Dialog | Qt.FramelessWindowHint)
         self.setWindowTitle(title)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setFixedWidth(width)
@@ -101,9 +104,7 @@ class Sheet(qt.QDialog):
     def showEvent(self, event):
         super().showEvent(event)
         parent = self.parentWidget().window()
-        proxy = parent.graphicsProxyWidget()
-        if proxy and proxy.scene().views():
-            parent = proxy.scene().views()[0]
+        parent = getattr(parent, "page_view", None) or parent
         center = parent.mapToGlobal(parent.rect().center())
         area = (qt.QApplication.screenAt(center) or qt.QApplication.primaryScreen()).availableGeometry()
         self.move(max(area.left(), min(center.x() - self.width() // 2, area.right() - self.width())),
@@ -327,8 +328,13 @@ class RailLabel(qt.QPushButton):
         self.setFocusPolicy(Qt.NoFocus)
         self.setStyleSheet("background:#ffede9;border:1px solid #ffd6cf;color:#c93f2c;border-radius:17px;")
         self.setCursor(Qt.PointingHandCursor)
-        self.clicked.connect(button.click)
+        self.clicked.connect(self.activate)
         self.hide()
+
+    def activate(self):
+        menu = self.parentWidget().folder_menu
+        menu.blocked = self.parentWidget().page_point(gui.QCursor.pos())
+        self.button.click()
 
     def expand(self):
         self.setChecked(True)
@@ -362,8 +368,8 @@ class FolderFlyout(qt.QFrame):
             QPushButton#more {font:bold 17px Arial;text-align:center;padding:0;}
             QPushButton#more[revealed="false"] {color:transparent;}
         """)
+        self.base_style = self.styleSheet()
         self.setFixedWidth(226)
-        # 图形阴影会在缩放后的代理控件上按未缩放的尺寸裁切内容。
         self.setAttribute(Qt.WA_StyledBackground)
         layout = qt.QVBoxLayout(self)
         layout.setContentsMargins(9, 9, 9, 9)
@@ -386,6 +392,7 @@ class FolderFlyout(qt.QFrame):
         self.hide()
         self.delay = core.QTimer(self, interval=60, singleShot=True)
         self.delay.timeout.connect(self.hide)
+        studio.setAttribute(Qt.WA_Hover)
         studio.installEventFilter(self)
         self.watcher = core.QFileSystemWatcher(self)
         self.refresh_timer = core.QTimer(self, interval=80, singleShot=True)
@@ -396,7 +403,7 @@ class FolderFlyout(qt.QFrame):
     def add_button(self, layout, text, action):
         button = qt.QPushButton(text)
         button.setCursor(Qt.PointingHandCursor)
-        button.setFixedHeight(34)
+        button.setFixedHeight(self.studio.px(34))
         button.clicked.connect(self.close_labels)
         button.clicked.connect(lambda: action())
         layout.addWidget(button)
@@ -413,7 +420,10 @@ class FolderFlyout(qt.QFrame):
             self.invalidate()
 
     def eventFilter(self, obj, event):
-        if obj is self.studio and event.type() in (core.QEvent.Resize, core.QEvent.WindowDeactivate):
+        if event.type() == core.QEvent.HoverMove:
+            self.track_pointer(event.pos())
+        elif event.type() in (core.QEvent.Resize, core.QEvent.WindowDeactivate, core.QEvent.HoverLeave):
+            self.blocked = None
             if self.rename_edit is None and not self.menu_open and not qt.QApplication.activePopupWidget():
                 self.close_labels()
         return super().eventFilter(obj, event)
@@ -443,14 +453,10 @@ class FolderFlyout(qt.QFrame):
         self.setProperty("docked", docked)
         self.style().unpolish(self)
         self.style().polish(self)
-        self.setFixedWidth(194 if docked else 226)
+        self.update_scale()
         self.setSizePolicy(qt.QSizePolicy.Fixed, qt.QSizePolicy.Fixed)
-        margins = (0, 0, 0, 0) if docked else (9, 9, 9, 9)
-        self.layout().setContentsMargins(*margins)
         for button in (self.studio.editor_button, self.studio.hist_button, self.studio.folder_button):
             button.setText(button.accessibleName() if docked else "")
-            button.setFixedWidth((160 if button is self.studio.folder_button else 194) if docked else 44)
-            button.setStyleSheet("QPushButton#rail {text-align:left;padding-left:12px;}" if docked else "")
         self.studio.folder_toggle.setVisible(docked)
         if docked:
             self.studio.rail.insertWidget(self.studio.rail.count() - 1, self, 0, Qt.AlignTop)
@@ -460,6 +466,31 @@ class FolderFlyout(qt.QFrame):
             self.hide()
         self.update_size()
         self.sync_selection()
+
+    def update_scale(self):
+        px = self.studio.px
+        style = scaled_style(self.base_style, self.studio.scale)
+        if self.styleSheet() != style:
+            self.setStyleSheet(style)
+        self.setFixedWidth(px(194 if self.docked else 226))
+        margin = 0 if self.docked else px(9)
+        self.layout().setContentsMargins(margin, margin, margin, margin)
+        self.layout().setSpacing(px(2))
+        for button in (self.studio.editor_button, self.studio.hist_button, self.studio.folder_button):
+            width = 160 if button is self.studio.folder_button else 194
+            button.setFixedWidth(px(width if self.docked else 44))
+            button.setStyleSheet(f"QPushButton#rail {{text-align:left;padding-left:{px(12)}px;}}"
+                                 if self.docked else "")
+        for label in (self.editor_label, self.pill, self.hist_label):
+            label.setFixedSize(px(94), px(34))
+            label.setIconSize(label.button.iconSize())
+        for button in self.findChildren(qt.QPushButton, options=Qt.FindDirectChildrenOnly):
+            button.setFixedHeight(px(34))
+        for row, _, name, more, _ in self.rows.values():
+            name.setProperty("docked", None)
+            name.setFixedHeight(px(34))
+            more.setFixedSize(px(32), px(32))
+        self.update_size()
 
     def toggle_tree(self, expanded):
         toggle = self.studio.folder_toggle
@@ -530,15 +561,6 @@ class FolderFlyout(qt.QFrame):
                     more.style().unpolish(more)
                     more.style().polish(more)
 
-    def clicked_at(self, point):
-        if self.menu_open:
-            return
-        for label in (self.editor_label, self.pill, self.hist_label):
-            if label.isVisible() and label.geometry().contains(point):
-                self.blocked = point
-                self.close_labels()
-                return
-
     def hideEvent(self, event):
         self.rename_edit = None
         self.delay.stop()
@@ -553,21 +575,13 @@ class FolderFlyout(qt.QFrame):
         self.editor_label.hide()
         self.update_size()
         pos = self.studio.folder_button.mapTo(self.studio, core.QPoint())
-        visible = self.visible_page()
+        visible = self.studio.visible_rect()
         x = min(pos.x() + self.pill.width() - 1, visible.right() - self.width() - 4)
         y = min(pos.y() - 5, visible.bottom() - self.height() - 4)
         self.move(max(visible.left() + 4, x), max(visible.top() + 4, y))
         self.show()
         self.raise_()
         self.pill.expand()
-
-    def visible_page(self):
-        proxy = self.studio.graphicsProxyWidget()
-        if proxy is None:
-            return self.studio.rect()
-        view = proxy.scene().views()[0]
-        area = view.mapToScene(view.viewport().rect()).boundingRect()
-        return proxy.mapFromScene(area).boundingRect().toRect().intersected(self.studio.rect())
 
     def populate(self):
         if self.rename_edit is not None:
@@ -613,7 +627,8 @@ class FolderFlyout(qt.QFrame):
             more.setObjectName("more")
             more.setProperty("revealed", False)
             more.setToolTip("文件夹操作")
-            more.setFixedSize(32, 32)
+            more.setAccessibleName("文件夹操作")
+            more.setFixedSize(self.studio.px(32), self.studio.px(32))
             more.setCursor(Qt.PointingHandCursor)
             more.clicked.connect(lambda checked, path=folder, anchor=more: manage_folder(self.studio, path, anchor))
             controls.addWidget(more)
@@ -634,8 +649,8 @@ class FolderFlyout(qt.QFrame):
         self.save_as.setVisible(not self.docked and self.studio.project is not None)
         self.all_button.setVisible(not self.docked)
         self.scroll.setVisible(bool(self.rows))
-        available = self.visible_page().height() - (262 if self.docked else 218)
-        height = min(self.scroll.widget().sizeHint().height() + 2, max(40, available))
+        available = self.studio.visible_rect().height() - self.studio.px(262 if self.docked else 218)
+        height = min(self.scroll.widget().sizeHint().height() + 2, max(self.studio.px(40), available))
         if self.scroll.height() != height:
             self.scroll.setFixedHeight(height)
         for path, (row, _, name, _, _) in self.rows.items():
@@ -643,12 +658,12 @@ class FolderFlyout(qt.QFrame):
                 continue
             name.setProperty("docked", self.docked)
             depth = len(path.relative_to(self.studio.store.root).parts) - 1
-            inset = min(depth, 4) * 13 if self.docked else 0
+            inset = self.studio.px(min(depth, 4) * 13) if self.docked else 0
             row.layout().setContentsMargins(inset, 0, 0, 0)
             text = path.name if self.docked else name.toolTip()
             elide = Qt.ElideRight if self.docked else Qt.ElideMiddle
             name.setText(name.fontMetrics().elidedText(text, elide,
-                                                        self.width() - 94 - inset).replace("&", "&&"))
+                                                        self.width() - self.studio.px(94) - inset).replace("&", "&&"))
         self.adjustSize()
 
     def begin_rename(self, folder):
@@ -857,7 +872,70 @@ class SaveProject(Sheet):
         self.error.setVisible(bool(self.error.text()))
 
 
-def cover(items, size, mosaic, store=None):
+class CoverSignals(core.QObject):
+    finished = core.pyqtSignal(object)
+
+
+class CoverJob(core.QRunnable):
+    def __init__(self, store, items, signals):
+        super().__init__()
+        self.store, self.items, self.signals = store, items, signals
+
+    def run(self):
+        try:
+            pixels = [self.store.thumbnail(item) for item in self.items]
+        except (OSError, ValueError, MemoryError, RuntimeError):
+            pixels = [b""] * len(self.items)
+        self.signals.finished.emit(pixels)
+
+
+class CoverLoader(core.QObject):
+    """一条后台读取队列。已滚出视口的卡片可直接跳过，重复请求合并。"""
+    def __init__(self, browser):
+        super().__init__(browser)
+        self.store = browser.studio.store
+        self.signals = CoverSignals()
+        self.signals.finished.connect(self.deliver, Qt.QueuedConnection)
+        self.pending = {}
+        self.active = None
+
+    def request(self, widget, items):
+        key = tuple((item.path, item.revision) for item in items)
+        widget.cover_key = key
+        if not items or all(item.preview == b"" for item in items):
+            widget.set_cover(items, [b""] * len(items))
+            return
+        if self.active and self.active[0] == key:
+            self.active[2].append(ref(widget))
+        else:
+            self.pending.setdefault(key, (items, []))[1].append(ref(widget))
+            self.start_next()
+
+    @staticmethod
+    def live(key, targets):
+        for target in targets:
+            widget = target()
+            if widget is not None and not sip.isdeleted(widget) and widget.cover_key == key:
+                yield widget
+
+    def start_next(self):
+        while self.active is None and self.pending:
+            key = next(iter(self.pending))
+            items, targets = self.pending.pop(key)
+            if any(self.live(key, targets)):
+                self.active = (key, items, targets)
+                core.QThreadPool.globalInstance().start(CoverJob(self.store, items, self.signals))
+
+    @core.pyqtSlot(object)
+    def deliver(self, pixels):
+        key, items, targets = self.active
+        self.active = None
+        for widget in self.live(key, targets):
+            widget.set_cover(items, pixels)
+        self.start_next()
+
+
+def cover(items, size, mosaic, pixels):
     image = gui.QPixmap(size)
     image.fill(Qt.transparent)
     painter = gui.QPainter(image)
@@ -875,10 +953,11 @@ def cover(items, size, mosaic, store=None):
         if not items:
             painter.fillRect(width, 0, 2, size.height(), gui.QColor("white"))
             painter.fillRect(0, height, size.width(), 2, gui.QColor("white"))
-    for index, project in enumerate(items[:4] if mosaic else items[:1]):
-        thumb = gui.QPixmap()
-        if not thumb.loadFromData(store.thumbnail(project) if store else project.preview):
+    for index, (project, data) in enumerate(zip(items, pixels)):
+        if not data or not project.preview_size:
             continue
+        w, h = project.preview_size
+        thumb = gui.QPixmap.fromImage(gui.QImage(data, w, h, w * 3, gui.QImage.Format_RGB888))
         thumb = thumb.scaled(width, height, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
         x, y = (index % 2) * (width + 2), (index // 2) * (height + 2)
         painter.drawPixmap(x, y, thumb, (thumb.width() - width) // 2,
@@ -887,22 +966,32 @@ def cover(items, size, mosaic, store=None):
     return image
 
 
+class RecentCover(qt.QPushButton):
+    def set_cover(self, items, pixels):
+        self.setIcon(gui.QIcon(cover(items, self.size(), False, pixels)))
+
+
 class ProjectCover(qt.QLabel):
-    def __init__(self, store, items, size, mosaic, status):
+    def __init__(self, loader, items, size, mosaic, status=None):
         super().__init__()
         self.setAlignment(Qt.AlignCenter)
         self.setFixedSize(size)
-        self.store, self.items, self.mosaic, self.status = store, items, mosaic, status
+        self.loader, self.mosaic, self.status = loader, mosaic, status
+        self.items = items
+        self.cover_key = None
 
     def paintEvent(self, event):
         if self.items is not None:
-            self.setPixmap(cover(self.items, self.size(), self.mosaic, self.store))
-            if not self.mosaic and not self.store.thumbnail(self.items[0]):
-                self.status.setText("缩略图损坏 · 右键修复" if self.items[0].settings else "项目无法读取 · 右键定位")
-                for action in qt.QWidget.actions(self.parentWidget()):
-                    action.setVisible(True)
-            self.items = None
+            items, self.items = self.items, None
+            self.loader.request(self, items[:4] if self.mosaic else items[:1])
         super().paintEvent(event)
+
+    def set_cover(self, items, pixels):
+        self.setPixmap(cover(items, self.size(), self.mosaic, pixels))
+        if self.status is not None and not self.mosaic and pixels and not pixels[0]:
+            self.status.setText("缩略图损坏 · 右键修复" if items[0].settings else "项目无法读取 · 右键定位")
+            for action in qt.QWidget.actions(self.parentWidget()):
+                action.setVisible(True)
 
 
 def parameter_text(settings):
@@ -925,7 +1014,7 @@ def parameter_text(settings):
 
 
 class LibraryTile(qt.QFrame):
-    """接收完整的按下和释放事件，让缩放视图保持鼠标捕获。"""
+    """接收完整的按下和释放事件，保证卡片点击与拖动行为一致。"""
     def __init__(self):
         super().__init__()
         self.setFocusPolicy(Qt.StrongFocus)
@@ -956,17 +1045,6 @@ class LibraryTile(qt.QFrame):
             core.QTimer.singleShot(0, self.open_action)
             return
         super().keyPressEvent(event)
-
-
-class FolderTile(LibraryTile):
-    def enterEvent(self, event):
-        self.more.show()
-        self.more.raise_()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self.more.hide()
-        super().leaveEvent(event)
 
 
 class ProjectTile(LibraryTile):
@@ -1002,7 +1080,7 @@ class ProjectTile(LibraryTile):
         if not item.preview:
             locate = qt.QAction("打开所在目录", self)
             locate.setVisible(item.preview == b"")
-            locate.triggered.connect(lambda: gui.QDesktopServices.openUrl(gui.QUrl.fromLocalFile(str(item.path.parent))))
+            locate.triggered.connect(lambda: gui.QDesktopServices.openUrl(core.QUrl.fromLocalFile(str(item.path.parent))))
             self.addAction(locate)
             if item.settings:
                 repair = qt.QAction("重建缩略图并备份", self)
@@ -1032,12 +1110,80 @@ class ProjectTile(LibraryTile):
         super().leaveEvent(event)
 
 
+class ProjectGallery(qt.QWidget):
+    """按缩略图比例排好位置，只创建视口附近的项目卡片。"""
+    def __init__(self, browser, projects, columns, show_folder):
+        super().__init__()
+        self.browser = browser
+        self.show_folder = show_folder
+        self.cards = {}
+        self.positions = []
+        self.columns = columns
+        self.projects = projects
+        self.card_height = browser.studio.px(63)  # 标题、摘要、边框和间距
+        self.setSizePolicy(qt.QSizePolicy.Expanding, qt.QSizePolicy.Fixed)
+        browser.scroll.verticalScrollBar().valueChanged.connect(self.update_visible)
+        browser.scroll.verticalScrollBar().rangeChanged.connect(self.update_visible)
+        self.layout_cards(browser.width() - browser.studio.px(46))
+
+    def layout_cards(self, width):
+        self.positions.clear()
+        heights = [0] * self.columns
+        card_width = self.browser.cover_size.width() + self.browser.studio.px(24)
+        spacing = self.browser.studio.px(12)
+        free = max(0, width - card_width * self.columns - spacing * (self.columns - 1))
+        for item in self.projects:
+            column = heights.index(min(heights))
+            x = column * (card_width + spacing) + round((column + 0.5) * free / self.columns)
+            height = self.browser.picture_size(item).height() + self.card_height
+            self.positions.append(core.QRect(x, heights[column], card_width, height))
+            heights[column] += height + spacing
+        self.setFixedHeight(max(heights) - spacing)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.oldSize().width() != event.size().width():
+            self.layout_cards(event.size().width())
+        self.update_visible()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.update_visible()
+
+    def update_visible(self):
+        if not self.isVisible():
+            return
+        viewport = self.browser.scroll.viewport()
+        top = -self.mapTo(viewport, core.QPoint()).y()
+        margin = viewport.height() // 2
+        bottom = top + viewport.height() + margin
+        visible = {i for i, rect in enumerate(self.positions)
+                   if rect.bottom() >= top - margin and rect.top() <= bottom}
+        for index in self.cards.keys() - visible:
+            card = self.cards.pop(index)
+            card.hide()
+            card.deleteLater()
+        for index in sorted(visible):
+            if index not in self.cards:
+                item = self.projects[index]
+                detail = datetime.fromtimestamp(item.modified).strftime("%Y-%m-%d  %H:%M")
+                if self.show_folder:
+                    detail = self.browser.studio.store.label(item.path.parent) + "  ·  " + detail
+                card = self.browser.tile(item.path.stem, detail, [item],
+                                         lambda path=item.path: self.browser.open_project(path), None)
+                card.setParent(self)
+                self.cards[index] = card
+                card.show()
+            self.cards[index].setGeometry(self.positions[index])
+
+
 class Browser(qt.QWidget):
     def __init__(self, studio, folder=None, *, page=None, history=None):
         super().__init__(studio)
         self.rename_edit = None
         self.folder_cards = {}
         self.studio = studio
+        self.covers = CoverLoader(self)
         self.history = recent_pages([*studio.history, studio.page]) if history is None else history
         self.setStyleSheet("""
             QFrame#tile:focus {border-color:#f27865;}
@@ -1067,6 +1213,8 @@ class Browser(qt.QWidget):
         self.navigation = Navigation(self, studio.store)
         bar.addWidget(self.navigation)
         self.page_zoom = PageZoom(self)
+        self.reflow_timer = core.QTimer(self, singleShot=True, interval=120)
+        self.reflow_timer.timeout.connect(self.reflow)
         bar.addWidget(self.page_zoom)
         self.title = qt.QLabel()
         self.title.setStyleSheet("font-size:21px;font-weight:normal;")
@@ -1075,7 +1223,9 @@ class Browser(qt.QWidget):
         self.search.setClearButtonEnabled(True)
         self.search.setPlaceholderText("搜索项目")
         self.search.setFixedWidth(180)
-        self.search.textChanged.connect(self.render)
+        self.search_timer = core.QTimer(self, singleShot=True, interval=140)
+        self.search_timer.timeout.connect(self.render)
+        self.search.textChanged.connect(lambda: self.search_timer.start())
         bar.addWidget(self.search)
         self.create = qt.QPushButton("＋ 新建文件夹")
         self.create.clicked.connect(self.add_folder)
@@ -1091,7 +1241,7 @@ class Browser(qt.QWidget):
         bar.addWidget(self.trash_button)
         self.new_image = qt.QPushButton("＋ 新建处理")
         self.new_image.setObjectName("primary")
-        self.new_image.setToolTip("打开新图片，返回时自动保存到此文件夹")
+        self.new_image.setToolTip("打开新图片，启用自动保存后返回时保存修改")
         self.new_image.clicked.connect(self.start_image)
         bar.addWidget(self.new_image)
         self.save_button = qt.QPushButton("保存到此文件夹")
@@ -1142,17 +1292,45 @@ class Browser(qt.QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.isVisible() and event.oldSize().width() != event.size().width():
-            scroll = self.scroll.verticalScrollBar()
-            value = scroll.value()
+        if event.oldSize().width() != event.size().width():
+            self.request_reflow()
+        elif self.isVisible() and self.scroll.widget() is not None:
+            gallery = self.scroll.widget().findChild(ProjectGallery)
+            if gallery is not None:
+                gallery.update_visible()
+
+    def update_scale(self):
+        self.title.setText(self.title.fontMetrics().elidedText(
+            self.title.toolTip(), Qt.ElideRight, self.studio.px(218)))
+        if self.in_trash and self.isVisible():
+            value = self.scroll.verticalScrollBar().value()
             self.render()
-            scroll.setValue(value)
+            self.scroll.verticalScrollBar().setValue(value)
+        else:
+            self.request_reflow()
+
+    def request_reflow(self):
+        if self.isVisible() and not self.in_trash:
+            self.reflow_timer.start()
+
+    def reflow(self):
+        if not self.isVisible() or self.rename_edit is not None or self.in_trash:
+            return
+        if self.rendered_width == self.width() and self.rendered_scale == self.studio.scale:
+            return
+        scroll = self.scroll.verticalScrollBar()
+        value = scroll.value()
+        self.render()
+        scroll.setValue(value)
 
     def import_zip(self):
         path, _ = qt.QFileDialog.getOpenFileName(self, "从 ZIP 恢复项目", "", "ZIP (*.zip)")
         if path:
             try:
-                self.show_folder(self.studio.store.import_zip(Path(path)))
+                result = []
+                if self.studio.run_task(self, "正在恢复项目",
+                                        lambda task: result.append(self.studio.store.import_zip(Path(path), task))):
+                    self.show_folder(result[0])
             except (OSError, ValueError, RuntimeError, BadZipFile) as error:
                 notice(self, "无法恢复项目", str(error))
 
@@ -1235,7 +1413,7 @@ class Browser(qt.QWidget):
         title = page.title(store, include_query=False)
         if folder is None and not self.show_all:
             title = "文件夹"
-        self.title.setText(self.title.fontMetrics().elidedText(title, Qt.ElideRight, 218))
+        self.title.setText(self.title.fontMetrics().elidedText(title, Qt.ElideRight, self.studio.px(218)))
         self.title.setMinimumWidth(0)
         self.title.setToolTip(title)
         self.search.blockSignals(True)
@@ -1293,7 +1471,11 @@ class Browser(qt.QWidget):
 
     def repair_preview(self, path):
         try:
-            self.studio.store.rebuild_preview(path)
+            store = self.studio.store
+            current = path == self.studio.project and store.revision(path) == self.studio.project_revision
+            store.rebuild_preview(path)
+            if current:
+                self.studio.project_revision = store.revision(path)
             self.reload_page()
         except (OSError, ValueError, MemoryError) as error:
             notice(self, "修复失败", str(error))
@@ -1315,21 +1497,23 @@ class Browser(qt.QWidget):
         layout.addWidget(chooser)
         row = qt.QHBoxLayout()
         layout.addLayout(row)
-        pictures = [qt.QLabel(), qt.QLabel()]
+        pictures = [ProjectCover(self.covers, None, core.QSize(270, 168), False) for _ in range(2)]
         for picture in pictures:
             picture.setAlignment(Qt.AlignCenter)
             row.addWidget(picture)
-        table = qt.QTableWidget(8, 2)
-        table.setVerticalHeaderLabels(["色调", "饱和度", "亮度", "空间", "模式", "合并开关", "分离通道", "高饱和提亮"])
+        table = qt.QTableWidget(9, 2)
+        table.setVerticalHeaderLabels(["色调", "饱和度", "亮度", "空间", "模式", "合并开关", "分离通道", "高饱和提亮", "画幅"])
         table.horizontalHeader().setSectionResizeMode(qt.QHeaderView.Stretch)
         table.setEditTriggers(qt.QAbstractItemView.NoEditTriggers)
         table.setMinimumSize(580, 290)
+        table.verticalHeader().setDefaultSectionSize(28)
         layout.addWidget(table)
 
         def update(index):
             columns = []
             for picture, item in zip(pictures, (first, others[index])):
-                picture.setPixmap(cover([item], core.QSize(270, 168), False, self.studio.store))
+                picture.clear()
+                self.covers.request(picture, [item])
                 settings = item.settings
                 names = SPACES[settings["space"]]
                 disabled = "、".join(name for name, on in zip(names, settings["checks"]) if not on)
@@ -1337,7 +1521,8 @@ class Browser(qt.QWidget):
                 if settings["mode"] == 2 and settings.get("grid_output"):
                     mode = "四格 · 合并结果"
                 columns.append([*map(str, settings["values"]), settings["space"], mode, disabled or "全部开启",
-                                names[settings["channel"]], "开启" if settings.get("enhance") else "关闭"])
+                                names[settings["channel"]], "开启" if settings.get("enhance") else "关闭",
+                                settings.get("ratio") or "原图"])
             table.setHorizontalHeaderLabels([first.path.stem, others[index].path.stem])
             for i, values in enumerate(zip(*columns)):
                 for j, text in enumerate(values):
@@ -1387,8 +1572,8 @@ class Browser(qt.QWidget):
             card = qt.QFrame()
             card.setObjectName("recent")
             row = qt.QHBoxLayout(card)
-            row.setContentsMargins(16, 10, 16, 10)
-            row.setSpacing(12)
+            row.setContentsMargins(*(self.studio.px(v) for v in (16, 10, 16, 10)))
+            row.setSpacing(self.studio.px(12))
             box = qt.QCheckBox()
             box.setAccessibleName("选择 " + store.label(entry.original))
             box.setChecked(entry in selected)
@@ -1512,12 +1697,17 @@ class Browser(qt.QWidget):
         self.scroll.setWidget(page)
 
     def render(self):
+        self.reflow_timer.stop()
+        self.search_timer.stop()
+        self.rendered_width = self.width()
+        self.rendered_scale = self.studio.scale
         self.rename_edit = None
         self.folder_cards.clear()
+        px = self.studio.px
         page = qt.QWidget()
         layout = qt.QVBoxLayout(page)
-        layout.setContentsMargins(0, 0, 4, 0)
-        layout.setSpacing(14)
+        layout.setContentsMargins(0, 0, px(4), 0)
+        layout.setSpacing(px(14))
         query = self.search.text().strip().casefold()
         if self.in_trash:
             self.render_trash(layout, query)
@@ -1528,18 +1718,18 @@ class Browser(qt.QWidget):
             strip = qt.QFrame()
             strip.setObjectName("recent")
             recent = qt.QHBoxLayout(strip)
-            recent.setContentsMargins(16, 10, 12, 10)
-            recent.setSpacing(7)
+            recent.setContentsMargins(px(16), px(10), px(12), px(10))
+            recent.setSpacing(px(7))
             label = qt.QLabel("最近项目")
             label.setObjectName("heading")
             recent.addWidget(label)
-            recent.addSpacing(10)
-            for item in self.items[:min(8, (self.width() - 275) // 94)]:
-                button = qt.QPushButton()
-                button.setFixedSize(86, 60)
+            recent.addSpacing(px(10))
+            for item in self.items[:min(8, (self.width() - px(275)) // px(94))]:
+                button = RecentCover()
+                button.setFixedSize(px(86), px(60))
                 button.setStyleSheet("QPushButton {padding:0;border:0;border-radius:8px;}")
-                button.setIcon(gui.QIcon(cover([item], core.QSize(86, 60), False, self.studio.store)))
-                button.setIconSize(core.QSize(86, 60))
+                self.covers.request(button, [item])
+                button.setIconSize(core.QSize(px(86), px(60)))
                 button.setToolTip(item.path.parent.name + " / " + item.path.stem)
                 button.clicked.connect(lambda checked, path=item.path: self.open_project(path))
                 recent.addWidget(button)
@@ -1548,54 +1738,37 @@ class Browser(qt.QWidget):
             all_projects.clicked.connect(self.list_projects)
             recent.addWidget(all_projects)
             layout.addWidget(strip)
-            layout.addSpacing(8)
-        available = self.width() - 76
-        columns = max(1, round((available + 12) / (365 if overview else 292)))
-        width = (available + 12) // columns - 36
+            layout.addSpacing(px(8))
+        available = self.width() - px(76)
+        target = px(365 if overview else 292)
+        columns = max(1, round((available + px(12)) / target))
+        width = (available + px(12)) // columns - px(36)
         self.cover_size = core.QSize(width, round(width * 0.62))
-        entries = [] if query or self.show_all else list(self.children)
+        folders = [] if query or self.show_all else self.children
         if query or self.show_all:
-            entries.extend(item for item in self.items if query in self.studio.store.label(item.path).casefold())
-        elif self.folder:
-            entries.extend(self.groups.get(self.folder, []))
+            projects = [item for item in self.items if query in self.studio.store.label(item.path).casefold()]
+        else:
+            projects = self.groups.get(self.folder, [])
         grid = qt.QGridLayout()
-        grid.setSpacing(12)
+        grid.setSpacing(px(12))
         layout.addLayout(grid)
         for col in range(columns):
             grid.setColumnStretch(col, 1)
-        gallery = qt.QHBoxLayout()
-        gallery.setSpacing(12)
-        layout.addLayout(gallery)
-        stacks = [qt.QVBoxLayout() for _ in range(columns)]
-        heights = [0] * columns
-        for stack in stacks:
-            stack.setSpacing(12)
-            gallery.addLayout(stack, 1)
-        for index, entry in enumerate(entries):
-            folders = isinstance(entry, Path)
-            if folders:
-                items = [item for item in self.items if item.path.is_relative_to(entry)]
-                title = entry.name
-                detail = ("置顶  ·  " if self.studio.store.pinned(entry) else "") + f"{len(items)} 个项目"
-                action = lambda path=entry: self.show_folder(path)
-            else:
-                items = [entry]
-                title = entry.path.stem
-                detail = datetime.fromtimestamp(entry.modified).strftime("%Y-%m-%d  %H:%M")
-                if not self.folder or query:
-                    detail = self.studio.store.label(entry.path.parent) + "  ·  " + detail
-                action = lambda path=entry.path: self.open_project(path)
-            tile = self.tile(title, detail, items, action, entry if folders else None)
-            if folders:
-                self.folder_cards[entry] = tile
-                grid.addWidget(tile, index // columns, index % columns, Qt.AlignHCenter | Qt.AlignTop)
-            else:
-                col = heights.index(min(heights))
-                stacks[col].addWidget(tile, alignment=Qt.AlignHCenter)
-                heights[col] += tile.sizeHint().height() + 12
-        for stack in stacks:
-            stack.addStretch()
-        if not entries:
+        folder_items = {}
+        if folders:
+            root = self.folder or self.studio.store.root
+            for item in self.items:
+                parent = root / item.path.relative_to(root).parts[0]
+                folder_items.setdefault(parent, []).append(item)
+        for index, folder in enumerate(folders):
+            items = folder_items.get(folder, [])
+            detail = ("置顶  ·  " if self.studio.store.pinned(folder) else "") + f"{len(items)} 个项目"
+            tile = self.tile(folder.name, detail, items, lambda path=folder: self.show_folder(path), folder)
+            self.folder_cards[folder] = tile
+            grid.addWidget(tile, index // columns, index % columns, Qt.AlignHCenter | Qt.AlignTop)
+        if projects:
+            layout.addWidget(ProjectGallery(self, projects, columns, not self.folder or bool(query)))
+        if not folders and not projects:
             text = "没有匹配的项目" if query else ("点击“＋ 新建文件夹”开始整理项目" if overview else "此文件夹暂无项目")
             if self.folder == self.studio.store.archive and not query:
                 text = "暂无已归档的文件夹"
@@ -1606,60 +1779,65 @@ class Browser(qt.QWidget):
         layout.addStretch()
         self.set_page_widget(page)
 
+    def picture_size(self, item):
+        if not item.preview_size:
+            return self.cover_size
+        source_width, source_height = item.preview_size
+        width = self.cover_size.width() + self.studio.px(14)
+        height = min(3 * width, round(width * source_height / source_width))
+        return core.QSize(width, max(1, height))
+
     def tile(self, title, detail, items, action, folder):
+        px = self.studio.px
         mosaic = folder is not None
-        tile = FolderTile() if mosaic else ProjectTile(self, items[0])
+        tile = LibraryTile() if mosaic else ProjectTile(self, items[0])
         tile.setObjectName("tile")
         tile.setProperty("photo", not mosaic)
         tile.open_action = action
         tile.delete_action = lambda: self.studio.remove_item(folder if mosaic else items[0].path)
-        tile.setFixedWidth(self.cover_size.width() + 24)
+        tile.setFixedWidth(self.cover_size.width() + px(24))
         tile.setCursor(Qt.PointingHandCursor)
         tile.setToolTip(title + "\n" + detail)
         layout = qt.QVBoxLayout(tile)
         margins = (10, 10, 10, 12) if mosaic else (3, 3, 3, 6)
-        layout.setContentsMargins(*margins)
-        layout.setSpacing(4)
+        layout.setContentsMargins(*(px(v) for v in margins))
+        layout.setSpacing(px(4))
         subtitle = qt.QLabel()
-        size = self.cover_size
-        if not mosaic and items[0].preview_size:
-            # 原始比例的预览保留竖图和横图的完整构图。
-            source_width, source_height = items[0].preview_size
-            width = self.cover_size.width() + 14
-            height = min(3 * width, round(width * source_height / source_width))
-            size = core.QSize(width, max(1, height))
-        picture = ProjectCover(self.studio.store, items, size, mosaic, subtitle)
+        size = self.cover_size if mosaic else self.picture_size(items[0])
+        picture = ProjectCover(self.covers, items, size, mosaic, subtitle)
         layout.addWidget(picture)
         row = qt.QHBoxLayout()
         layout.addLayout(row)
         caption = qt.QLabel()
         caption.setObjectName("heading")
         caption.setText(caption.fontMetrics().elidedText(title, Qt.ElideRight,
-                                                        self.cover_size.width() - (40 if mosaic else 0)))
+                                                        self.cover_size.width() - (px(40) if mosaic else 0)))
         caption.setMinimumWidth(0)
         if folder:
             heading = qt.QStackedWidget()
-            heading.setFixedHeight(28)
+            heading.setFixedHeight(px(28))
             heading.addWidget(caption)
             row.addWidget(heading, 1)
             more = qt.QPushButton("···")
-            more.setFixedSize(32, 24)
+            more.setFixedSize(px(32), px(24))
             more.setToolTip("文件夹操作")
+            more.setAccessibleName("文件夹操作")
             more.clicked.connect(lambda: manage_folder(self, folder, more))
             tile.more = more
             more.setParent(tile)
-            more.move(tile.width() - more.width() - 16, 16)
-            more.setStyleSheet("QPushButton {background:white;border:0;border-radius:12px;padding:0;font:bold 16px Arial;}"
-                               "QPushButton:hover {background:#ffede9;color:#c93f2c;}")
-            more.hide()
+            more.move(tile.width() - more.width() - px(16), px(16))
+            more.setStyleSheet(scaled_style("QPushButton {background:white;border:0;border-radius:12px;padding:0;font:bold 16px Arial;}"
+                               "QPushButton:hover {background:#ffede9;color:#c93f2c;}", self.studio.scale))
+            more.show()
         else:
             row.addWidget(caption, 1)
             more = qt.QToolButton()
             more.setText("···")
             more.setToolTip("项目操作")
-            more.setFixedSize(30, 24)
-            more.setStyleSheet("QToolButton {border:0;border-radius:12px;background:transparent;font:bold 16px Arial;}"
-                               "QToolButton:hover {background:#ffede9;} QToolButton::menu-indicator {image:none;}")
+            more.setAccessibleName("项目操作")
+            more.setFixedSize(px(30), px(24))
+            more.setStyleSheet(scaled_style("QToolButton {border:0;border-radius:12px;background:transparent;font:bold 16px Arial;}"
+                               "QToolButton:hover {background:#ffede9;} QToolButton::menu-indicator {image:none;}", self.studio.scale))
             menu = tile.menu = PopupMenu(more)
             menu.aboutToShow.connect(self.studio.folder_menu.begin_options)
             menu.aboutToHide.connect(self.studio.folder_menu.end_options)
@@ -1667,7 +1845,7 @@ class Browser(qt.QWidget):
             more.setCursor(Qt.PointingHandCursor)
             more.clicked.connect(lambda: self.show_project_menu(more, menu))
             row.addWidget(more)
-            caption.setText(caption.fontMetrics().elidedText(title, Qt.ElideRight, self.cover_size.width() - 38))
+            caption.setText(caption.fontMetrics().elidedText(title, Qt.ElideRight, self.cover_size.width() - px(38)))
             summary, mode = parameter_text(items[0].settings)
             tile.setToolTip(f"{title}\n{summary}\n{mode}\n{detail}")
             detail = summary
@@ -1675,9 +1853,9 @@ class Browser(qt.QWidget):
                 detail = "缩略图损坏 · 右键修复" if items[0].settings else "项目无法读取 · 右键定位"
         subtitle.setObjectName("hint")
         if mosaic:
-            subtitle.setText(subtitle.fontMetrics().elidedText(detail, Qt.ElideRight, 220))
+            subtitle.setText(subtitle.fontMetrics().elidedText(detail, Qt.ElideRight, px(220)))
         else:
-            subtitle.setStyleSheet("font-size:12px;")
+            subtitle.setStyleSheet(f"font-size:{px(12)}px;")
             if subtitle.fontMetrics().horizontalAdvance(detail) > self.cover_size.width() and items[0].settings:
                 hue, saturation, brightness = items[0].settings["values"]
                 detail = f"{hue:+d}° · {saturation:+d}% · {brightness:+d}%".replace("+0", "0")

@@ -3,6 +3,7 @@ from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from main import *
 from colors import adjust, merge
+from time import monotonic
 from PyQt5.QtTest import QTest
 import tempfile
 root=Path(tempfile.mkdtemp(prefix='图像处理测试_'))
@@ -45,10 +46,17 @@ def load(name):
     print(name,flush=True)
 load('色卡.png')
 records=['# 彩色图像处理系统测试记录','','测试图由 fixtures.py 生成。使用 PyQt5 窗口及 Qt 文件对话框自动操作，截图为完整窗口。','','|编号|原图|操作|验证结果|','|---|---|---|---|']
+def wait_preview():
+    deadline = monotonic() + 15
+    while w.timer.isActive() or w.settle_timer.isActive() or w.preview_queue.active:
+        assert monotonic() < deadline, "预览超时"
+        QTest.qWait(10)
+    app.processEvents()
+
 def capture(name,note):
-    QTest.qWait(100)
+    wait_preview()
     data=w.process(w.original)
-    preview=w.process(w.thumbnail)
+    preview=thumbnail(Image.fromarray(data))
     assert w.after.source.toImage().convertToFormat(gui.QImage.Format_RGB888)==gui.QImage(preview.tobytes(),preview.shape[1],preview.shape[0],preview.shape[1]*3,gui.QImage.Format_RGB888)
     stem=f'{len(records)-5:02d}_{name}'
     assert view.grab().save(str(shots/(stem+'.png')))
@@ -104,7 +112,7 @@ load('色卡.png')
 w.mode.button(2).click()
 for space, names in SPACES.items():
     w.space.button(list(SPACES).index(space)).click()
-    QTest.qWait(120)
+    wait_preview()
     assert w.results.currentIndex() == 1
     assert w.save_button.text() == '导出完整调色图'
     assert [title.text() for title, image in w.tiles][:len(names)] == names
@@ -123,7 +131,7 @@ for space, names in SPACES.items():
     print(stem, flush=True)
 w.space.button(2).click()
 w.sliders[0].setValue(120)
-QTest.qWait(120)
+wait_preview()
 assert w.tiles[-1][1].source.toImage().pixelColor(50, 50).getRgb()[:3] == (0, 255, 0)
 path = out/'多通道预览_彩色结果.png'
 dialog(w.save_button, path, 'PNG (*.png)')
@@ -137,13 +145,13 @@ records.append('|多通道保存|色卡.png|色调 +120°，保存彩色图并�
 w.space.button(1).click()
 w.mode.button(2).click()
 w.values[0].setValue(25)
-QTest.qWait(120)
+wait_preview()
 width = w.before.width()
 w.detach_panel()
 QTest.qWait(120)
 assert w.toolbox.isVisible() and w.before.width() > width
 w.values[1].setValue(15)
-QTest.qWait(120)
+wait_preview()
 assert w.tiles[0][1].source is not None
 w.attach_button.click()
 QTest.qWait(250)
@@ -174,7 +182,7 @@ w.set_ratio(None)
 for slider, value in zip(w.sliders, (25, 15, 8)):
     slider.setValue(value)
 w.split_button.click()
-QTest.qWait(120)
+wait_preview()
 assert w.after.original is not None
 assert view.grab().save(str(shots / '31_宽幅色块分界对比.png'))
 records.append('|31_宽幅色块分界对比|宽幅色块.png|色调 +25°，饱和度 +15%，亮度 +8%|分界对比与居中裁切通过|')
