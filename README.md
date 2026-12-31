@@ -2,9 +2,17 @@
 
 Windows 桌面應用程式，使用 PyQt5、NumPy 和 Pillow。可以調整色調、飽和度與亮度，並比較同一張圖片在 RGB、CMYK、HSI 和 YCrCb 中的各個通道。
 
-![合成色卡的 YCrCb 多通道預覽，右側顯示三個分量與調色結果](preview.png)
+**[下載 Windows 64 位元便攜版（ZIP，約 33 MB）](https://github.com/chenyanyanchen09-stack/color-image-studio/releases/download/v1.3.0/ColorImageStudio-1.3.0-Windows-x64.zip)** · [版本說明與 SHA-256](https://github.com/chenyanyanchen09-stack/color-image-studio/releases/tag/v1.3.0)
 
-## 執行
+解壓縮後雙擊 `ColorImageStudio.exe` 即可啟動，無需安裝 Python。此版本未簽署程式碼。
+
+## 20 秒操作演示
+
+調整湖景的色調、飽和度與亮度，拖動分界線比較原圖，再切換到 YCrCb 多通道預覽並匯出 PNG。[觀看高清 MP4](https://github.com/chenyanyanchen09-stack/color-image-studio/releases/download/v1.3.0/ColorImageStudio-demo.mp4)
+
+![調色、分界比較、YCrCb 多通道預覽與 PNG 匯出](demo.gif)
+
+## 從原始碼執行
 
 在 Windows 的 PowerShell 中，進入專案目錄。建議使用 64 位元 Python 3.13。
 
